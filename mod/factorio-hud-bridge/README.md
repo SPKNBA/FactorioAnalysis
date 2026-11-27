@@ -21,6 +21,14 @@ Compact**, changing the width, the results area and the text size. Each size has
 standard height that only grows (then scrolls) when the chain needs more room. Your
 choice is remembered. The ⋮ button is reserved for future options.
 
+The **Totals | Structure** switch picks the view. **Totals** sums the chain as above.
+**Structure** shows the multi-level bill of materials: every part indented under
+the parent that consumes it, with the quantity per parent (×), the rate at the
+current target and the machines that part needs. Click **-** / **+** to collapse or
+expand a branch. A part used by several parents is shown in full once, then
+marked *see above*. For example, red science is copper plate (← copper ore) plus
+gear (← iron plate ← iron ore).
+
 When nothing is hovered, pick any item and a target rate in the **Make … at …** strip,
 or choose a belt speed from the **Belt speed…** dropdown: a full belt (yellow 15/s,
 red 30/s, blue 45/s, turbo 60/s) or one lane (half that). With "Use my research" on,
@@ -45,6 +53,37 @@ The hovered machine itself always uses its real numbers: its actual recipe, spee
 research productivity, capped at the recipe's maximum. For drills it also uses
 mining productivity and, for pumpjacks, the well's yield.
 
+## Live web view
+
+Run this once, from the repo:
+
+```
+.venv/bin/python -m factorio_hud.liveview
+```
+
+It opens `http://127.0.0.1:8765` and waits. In game, press **Send to web** (the
+export icon in the panel's title bar) to send what the panel shows, or hover a
+machine and press **Ctrl+Shift+W** (rebindable under Controls) to send that machine
+with its real recipe, speed and productivity. The page swaps in the new flow graph
+straight away, with no reload. The mod writes `script-output/factorio-hud/live.json`
+and the server watches it, because a mod can only write files.
+
+## Bill of materials export
+
+```
+/fhud-bom electronic-circuit 15
+```
+
+Builds the item's product structure (multi-level bill of materials: one node per
+part, parent→child quantities, low-level codes, where-used, loops flagged) using
+your research setting. It writes it, with the requirements at the given rate, the
+ratios per 1/s and the perfect whole-machine ratio, to
+`script-output/factorio-hud/bom-<item>.json`. Read it with
+`python -m factorio_hud.bom electronic-circuit --inputs iron-ore=15,copper-ore=15`
+(run from the repo with `PYTHONPATH=src`). For a drawn node view (a left-to-right pipeline graph:
+sources on the left, arrows sized by flow rate, loops dashed; laid out by Graphviz), run
+`python -m factorio_hud.flowgraph electronic-circuit --open`. See [docs/product-structure.md](../../docs/product-structure.md).
+
 ## Install
 
 ```bash
@@ -63,8 +102,12 @@ so edits take effect the next time a save is loaded.
 Runs the game headless (`--benchmark`) with Space Age and a test mod
 (`tests/fhud-test`). The test mod builds machines on a fresh map and checks the
 solver, the research snapshot and the live-entity readings against numbers
-measured in the engine. It uses its own config and data folder (`.test-run/`), so
-it doesn't touch your saves and can run while the game is open.
+measured in the engine. It also checks the bill of materials: its invariants, and
+that its explosion equals the solver for every product. After the game run, the
+runner tests the Python BOM model without the game (`scripts/smoke_bom.py`) and
+recomputes every BOM export in Python (`scripts/check_bom.py`). It uses its own
+config and data folder (`.test-run/`), so it doesn't touch your saves and can run
+while the game is open.
 
 ## External HUD
 

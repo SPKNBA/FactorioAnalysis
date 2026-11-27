@@ -9,6 +9,7 @@
 -- The old external-HUD broadcast (state.json) is still emitted so the Python
 -- HUD keeps working too; set BROADCAST_ENABLED to false to stop that writer.
 
+local export = require("scripts.export")
 local calculator = require("scripts.calculator")
 local context = require("scripts.context")
 local gui = require("scripts.gui")
@@ -157,6 +158,10 @@ script.on_event(defines.events.on_gui_checked_state_changed, function(event)
     gui.on_checked(event)
 end)
 
+script.on_event(defines.events.on_gui_switch_state_changed, function(event)
+    gui.on_switch(event)
+end)
+
 script.on_event(defines.events.on_gui_elem_changed, function(event)
     gui.on_elem_changed(event)
 end)
@@ -182,6 +187,40 @@ script.on_event({
     local player = game.get_player(event.player_index)
     if player then gui.refresh(player) end
 end)
+
+-- ───── BOM export (feeds offline analysis / a future flow engine) ─────
+
+commands.add_command("fhud-bom",
+    "<item-or-fluid> [rate per second]  Export the bill of materials (part structure, ratios, "
+        .. "where-used, requirements) to script-output/factorio-hud/bom-<name>.json",
+    function(cmd)
+        local player = cmd.player_index and game.get_player(cmd.player_index) or nil
+        local args = {}
+        for w in string.gmatch(cmd.parameter or "", "%S+") do args[#args + 1] = w end
+        local _, msg = export.write(args[1], tonumber(args[2] or "1"), player)
+        if player then player.print(msg) else game.print(msg) end
+    end)
+
+-- Hotkey (default Ctrl+Shift+W): send the hovered machine, else the panel's target,
+-- to the live web view.
+script.on_event("fhud-send-to-web", function(event)
+    local player = game.get_player(event.player_index)
+    if player then gui.send_to_web(player, true) end
+end)
+
+-- For other mods, the console and a future flow engine:
+--   remote.call("factorio_hud", "export_bom", name, rate?, player_index?) -> path?, message
+--   remote.call("factorio_hud", "send_live", name, rate?, player_index?)  -> path?, message
+remote.add_interface("factorio_hud", {
+    export_bom = function(name, rate, player_index)
+        local player = player_index and game.get_player(player_index) or nil
+        return export.write(name, rate, player)
+    end,
+    send_live = function(name, rate, player_index)
+        local player = player_index and game.get_player(player_index) or nil
+        return export.write(name, rate, player, { live = true, source = "remote" })
+    end,
+})
 
 -- ───── periodic refresh ─────
 -- Catches recipe / module / beacon changes on the hovered machine. Cheap: the

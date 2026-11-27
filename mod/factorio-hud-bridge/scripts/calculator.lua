@@ -487,6 +487,34 @@ build = function(product, rate, depth, path, opts, totals)
     return node
 end
 
+-- ───── selection primitives (shared with scripts/bom.lua) ─────
+
+function M.pick_recipe(product, tech)
+    ensure_caches()
+    return choose_recipe(product, tech)
+end
+
+function M.pick_crafter(recipe, tech)
+    ensure_caches()
+    return choose_crafter(recipe, tech)
+end
+
+function M.pick_drill(resource, tech)
+    ensure_caches()
+    return choose_drill(resource, tech)
+end
+
+function M.resource_for(product)
+    ensure_caches()
+    return resource_cache[product]
+end
+
+function M.is_default_raw(product)
+    return defaults.raw[product] == true
+end
+
+M.product_index = product_index
+
 function M.solve(product, rate, opts)
     ensure_caches()
     opts = opts or {}

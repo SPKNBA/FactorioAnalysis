@@ -1,9 +1,9 @@
 {
     "name": "factorio-hud-bridge",
-    "version": "0.3.1",
+    "version": "0.4.0",
     "title": "Factorio HUD",
     "author": "FactorioAnalysis",
     "factorio_version": "2.1",
     "dependencies": ["base"],
-    "description": "In-game production-chain HUD. Hover any crafter or mining drill and see the full chain (machines needed, raw inputs, byproducts) scaled to that entity's actual throughput — modules, beacons and research all factored in. Idle fallback: pick any item + target rate. Also still broadcasts focus state to script-output/factorio-hud/state.json for the external Python HUD."
+    "description": "In-game production-chain HUD. Hover any crafter or mining drill and see the full chain (machines needed, raw inputs, byproducts) scaled to that machine's actual throughput — modules, beacons and research productivity included. Respects your research: only unlocked recipes and buildings are used, and anything still locked is listed with the technology to research. Idle fallback: pick any item + target rate. Also broadcasts focus state to script-output/factorio-hud/state.json for the external Python HUD."
 }

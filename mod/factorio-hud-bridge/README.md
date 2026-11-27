@@ -1,16 +1,49 @@
-# Factorio HUD Bridge
+# Factorio HUD (factorio-hud-bridge)
 
-Tiny companion mod for the external [Factorio HUD](../../README.md). Every half-second
-it writes the player's current focus to `script-output/factorio-hud/state.json`:
+In-game production-chain panel for Factorio 2.1 / Space Age.
 
-- `entity` — selected (or opened) crafting entity: name, type, current recipe,
-  **effective** `crafting_speed` and `productivity_bonus` (already including modules,
-  beacons and research), installed modules.
-- `player` — surface + force (so the HUD can filter planet-specific recipes).
-- `research` — current research + progress (reserved for a future "finish current
-  research in N minutes" view).
+Click the circuit button in the top-left mod button bar to open the panel. Hover
+(or open) any crafter or mining drill and the panel shows what it takes to keep
+**that machine** running at its real speed:
 
-The mod never draws UI inside the game. All logic is in the external HUD.
+- **Machines needed**: every building in the chain. The grey `→ N` column is the
+  whole number of buildings to place. "Hand-craft (you)" appears before you've
+  unlocked a building that can make a step, and shows how much of your own
+  crafting time it takes.
+- **Raw inputs**: ores, crude oil, water and so on, per second.
+- **Byproducts**: extra outputs (for example heavy/light oil from advanced oil processing).
+- **Needs research**: inputs your force can't make yet, with the technology that
+  unlocks them, how many prerequisites are still missing, and progress if it's
+  being researched. Click the technology to open it in the tech tree.
+
+The magnifier button in the panel's title bar cycles the size **Normal → Large →
+Compact**, changing the width, the results area and the text size. Each size has a
+standard height that only grows (then scrolls) when the chain needs more room. Your
+choice is remembered. The ⋮ button is reserved for future options.
+
+When nothing is hovered, pick any item and a target rate in the **Make … at …** strip,
+or choose a belt speed from the **Belt speed…** dropdown: a full belt (yellow 15/s,
+red 30/s, blue 45/s, turbo 60/s) or one lane (half that). With "Use my research" on,
+only belts you've unlocked are listed.
+
+## Use my research (on by default)
+
+With the checkbox on, the chain only uses what your force has actually unlocked:
+
+- recipes your force has enabled (for example basic oil processing until advanced
+  oil processing is researched)
+- the fastest building you can build: one whose item has an unlocked recipe, or
+  one you've already placed somewhere
+- research productivity bonuses (recipe productivity techs, mining productivity)
+  and mining with fluid (uranium needs it)
+
+Turn it off for the theoretical best: every recipe, the fastest building in the
+game, and no research bonuses.
+
+The hovered machine itself always uses its real numbers: its actual recipe, speed
+(modules, beacons, quality), module/beacon/base productivity plus the recipe's
+research productivity, capped at the recipe's maximum. For drills it also uses
+mining productivity and, for pumpjacks, the well's yield.
 
 ## Install
 
@@ -18,9 +51,23 @@ The mod never draws UI inside the game. All logic is in the external HUD.
 ./scripts/install_mod.sh
 ```
 
-That symlinks `mod/factorio-hud-bridge` into `~/Library/Application Support/factorio/mods`,
-so edits to `control.lua` take effect on the next save-load (or `/c game.reload_mods()`
-in a dev session with cheats enabled).
+This symlinks `mod/factorio-hud-bridge` into `~/Library/Application Support/factorio/mods`,
+so edits take effect the next time a save is loaded.
 
-Enable the mod in-game (Mods → factorio-hud-bridge → enabled), load a save, and the
-external HUD's "Follow in-game" toggle will light up when the mod starts writing state.
+## Tests
+
+```bash
+./scripts/test_mod.sh
+```
+
+Runs the game headless (`--benchmark`) with Space Age and a test mod
+(`tests/fhud-test`). The test mod builds machines on a fresh map and checks the
+solver, the research snapshot and the live-entity readings against numbers
+measured in the engine. It uses its own config and data folder (`.test-run/`), so
+it doesn't touch your saves and can run while the game is open.
+
+## External HUD
+
+The mod still writes the hovered machine to `script-output/factorio-hud/state.json`
+for the external Python HUD. Set `BROADCAST_ENABLED = false` in `control.lua` to
+turn that off.

@@ -1,0 +1,291 @@
+-- In-engine tests for factorio-hud-bridge (run headless via scripts/test_mod.sh).
+--
+-- Requires the real mod's modules directly, builds a small test world on
+-- Nauvis, and checks the solver / research snapshot / entity reading against
+-- numbers measured from the engine. Results go to script-output/fhud-test.txt;
+-- any line starting with FAIL or ERROR fails the run.
+
+local calc = require("__factorio-hud-bridge__.scripts.calculator")
+local tech = require("__factorio-hud-bridge__.scripts.tech")
+local context = require("__factorio-hud-bridge__.scripts.context")
+
+local out = {}
+local function line(s) out[#out + 1] = s end
+local function flush() helpers.write_file("fhud-test.txt", table.concat(out, "\n") .. "\n", false) end
+local function ser(x) return serpent.line(x, { comment = false, nocode = true }) end
+
+local function check(cond, label, detail)
+    line((cond and "PASS " or "FAIL ") .. label .. ((not cond and detail) and ("  -- " .. detail) or ""))
+end
+local function near(a, b, rel)
+    if a == nil or b == nil then return false end
+    return math.abs(a - b) <= (rel or 1e-6) * math.max(1, math.abs(b))
+end
+local function guarded(label, fn)
+    local ok, err = pcall(fn)
+    if not ok then line("ERROR " .. label .. ": " .. tostring(err)) end
+end
+
+local force, surface
+local ent = {}
+
+local function snap_now()
+    tech.mark_dirty(force)
+    return tech.get(force)
+end
+
+-- Solve every item / fluid in both modes; any Lua error is a failure.
+local function sweep(label, snap)
+    local n, locked_items, errors = 0, 0, 0
+    local function one(name)
+        if not calc.has_recipe_or_resource(name) then return end
+        n = n + 1
+        local ok1, sol = pcall(calc.solve, name, 1, { tech = snap })
+        local ok2, err2 = pcall(calc.solve, name, 1, {})
+        if not ok1 then errors = errors + 1; line("ERROR sweep[" .. label .. "] tech " .. name .. ": " .. tostring(sol)) end
+        if not ok2 then errors = errors + 1; line("ERROR sweep[" .. label .. "] ideal " .. name .. ": " .. tostring(err2)) end
+        if ok1 and next(sol.locked) then
+            locked_items = locked_items + 1
+            if label == "all" then line("INFO   still locked in " .. name .. ": " .. ser(sol.locked)) end
+            for _, l in pairs(sol.locked) do
+                local okU, errU = pcall(function()
+                    if l.reason == "recipe" then tech.unlock_for_recipe(force, l.recipe)
+                    elseif l.reason == "machine" then tech.unlock_for_entity(force, l.machine)
+                    else tech.unlock_for_fluid_mining(force) end
+                end)
+                if not okU then errors = errors + 1; line("ERROR unlock lookup for " .. name .. ": " .. tostring(errU)) end
+            end
+        end
+    end
+    for name in pairs(prototypes.item) do one(name) end
+    for name in pairs(prototypes.fluid) do one(name) end
+    line(string.format("INFO sweep[%s]: %d products solved, %d with locked inputs, %d errors", label, n, locked_items, errors))
+    check(errors == 0, "sweep[" .. label .. "] solves every product without errors")
+    return locked_items
+end
+
+local function setup_world()
+    force = game.forces.player
+    surface = game.surfaces.nauvis
+    surface.request_to_generate_chunks({ 0, 0 }, 3)
+    surface.force_generate_chunk_requests()
+    local tiles = {}
+    for x = -60, 60 do for y = -60, 60 do tiles[#tiles + 1] = { name = "refined-concrete", position = { x, y } } end end
+    surface.set_tiles(tiles)
+    for _, e in pairs(surface.find_entities_filtered{ area = { { -60, -60 }, { 60, 60 } } }) do
+        if e.type ~= "character" then e.destroy() end
+    end
+end
+
+-- ───── phase 1: fresh force, nothing researched ─────
+local function phase_fresh()
+    local snap = snap_now()
+    line("INFO fresh: researched " .. snap.researched .. "/" .. snap.total)
+    check(snap.researched == 0, "fresh force has nothing researched")
+    check(snap.machines["stone-furnace"] == true, "stone furnace is available from the start")
+    check(not snap.machines["assembling-machine-1"], "assembling machine 1 is locked at start")
+    check(not snap.machines["electromagnetic-plant"], "EM plant is locked at start")
+
+    -- Gears at start: no assembler yet -> hand-crafting; plates from stone furnaces.
+    local sol = calc.solve("iron-gear-wheel", 1, { tech = snap })
+    line("INFO fresh gears: " .. ser(sol.machines) .. " locked=" .. ser(sol.locked))
+    if snap.enabled["iron-gear-wheel"] then
+        check(near(sol.machines["character"], 0.5), "gears at start are hand-crafted (0.5 of your time)", ser(sol.machines))
+        check(near(sol.machines["stone-furnace"], 6.4), "2 plates/s needs 6.4 stone furnaces", ser(sol.machines))
+        check(near(sol.raws["iron-ore"], 2), "2 iron ore/s raw", ser(sol.raws))
+    else
+        check(sol.locked["iron-gear-wheel"] ~= nil, "gears locked at start")
+    end
+
+    -- Electronic circuits are behind research at the start of 2.x.
+    sol = calc.solve("electronic-circuit", 1, { tech = snap })
+    if not snap.enabled["electronic-circuit"] then
+        local l = sol.locked["electronic-circuit"]
+        check(l ~= nil and l.reason == "recipe", "EC is locked by recipe at start", ser(sol.locked))
+        local u = l and tech.unlock_for_recipe(force, l.recipe)
+        check(u ~= nil, "EC unlock technology found", ser(u))
+        line("INFO EC unlocked by: " .. ser(u))
+    end
+
+    -- Oil: pumpjack/refinery are behind research.
+    sol = calc.solve("petroleum-gas", 10, { tech = snap })
+    local pg = sol.locked["petroleum-gas"]
+    check(pg ~= nil, "petroleum gas locked at start", ser(sol.locked))
+    local u = pg and (pg.reason == "recipe" and tech.unlock_for_recipe(force, pg.recipe) or tech.unlock_for_entity(force, pg.machine))
+    check(u ~= nil, "petroleum gas unlock technology found", ser(pg))
+    line("INFO petroleum gas: " .. ser(pg) .. " -> " .. ser(u))
+
+    -- Uranium ore needs mining-with-fluid research.
+    sol = calc.solve("uranium-ore", 1, { tech = snap })
+    local uo = sol.locked["uranium-ore"]
+    check(uo ~= nil and uo.reason == "fluid-mining", "uranium ore locked behind fluid mining", ser(sol.locked))
+    local uf = tech.unlock_for_fluid_mining(force)
+    check(uf ~= nil and uf.missing > 0, "fluid-mining unlock found with prerequisites", ser(uf))
+
+    -- Ideal mode ignores research entirely.
+    sol = calc.solve("electronic-circuit", 1, {})
+    check(next(sol.locked) == nil, "ideal mode never reports locked inputs", ser(sol.locked))
+    check((sol.machines["electromagnetic-plant"] or 0) > 0, "ideal mode picks the EM plant for circuits", ser(sol.machines))
+
+    -- Belt presets in the GUI use belt_speed * 480 items/s.
+    local rates = {}
+    for _, n in ipairs({ "transport-belt", "fast-transport-belt", "express-transport-belt", "turbo-transport-belt" }) do
+        rates[#rates + 1] = prototypes.entity[n].belt_speed * 480
+    end
+    check(near(rates[1], 15) and near(rates[2], 30) and near(rates[3], 45) and near(rates[4], 60),
+        "belt presets: 15 / 30 / 45 / 60 items/s", ser(rates))
+
+    sweep("fresh", snap)
+end
+
+-- ───── phase 2: automation-2 researched ─────
+local function phase_mid()
+    force.technologies["automation-2"].research_recursive()
+    local snap = snap_now()
+    line("INFO mid: researched " .. snap.researched .. "/" .. snap.total)
+    check(snap.machines["assembling-machine-2"] == true, "assembling machine 2 unlocked")
+    check(not snap.machines["assembling-machine-3"], "assembling machine 3 still locked")
+
+    local sol = calc.solve("electronic-circuit", 1, { tech = snap })
+    check((sol.machines["assembling-machine-2"] or 0) > 0, "circuits use assembling machine 2", ser(sol.machines))
+    check(sol.machines["assembling-machine-3"] == nil and sol.machines["electromagnetic-plant"] == nil,
+        "no locked buildings in the circuit chain", ser(sol.machines))
+    check(sol.machines["character"] == nil, "no hand-crafting once assemblers exist", ser(sol.machines))
+
+    -- Research productivity: +50% on gears -> 1 gear/s needs 1 / (1.5 * 0.75 / 0.5) AM2.
+    force.recipes["iron-gear-wheel"].productivity_bonus = 0.5
+    snap = snap_now()
+    sol = calc.solve("iron-gear-wheel", 1, { tech = snap })
+    check(near(sol.machines["assembling-machine-2"], 1 / (1.5 * 1.5)), "gear research productivity applied", ser(sol.machines))
+    check(near(sol.raws["iron-ore"], 2 / 1.5), "productivity reduces ore demand", ser(sol.raws))
+    sol = calc.solve("iron-gear-wheel", 1, {})
+    check(near(sol.machines["assembling-machine-3"], 0.4), "ideal mode: AM3, no research bonus", ser(sol.machines))
+    -- Cap: productivity can't exceed maximum_productivity (+300%).
+    force.recipes["iron-gear-wheel"].productivity_bonus = 10
+    snap = snap_now()
+    sol = calc.solve("iron-gear-wheel", 1, { tech = snap })
+    check(near(sol.raws["iron-ore"], 2 / 4), "productivity capped at maximum_productivity", ser(sol.raws))
+    force.recipes["iron-gear-wheel"].productivity_bonus = 0
+end
+
+-- ───── phase 3: live entities ─────
+local function phase_entities()
+    -- Assembler with research productivity: entity.productivity_bonus excludes it.
+    force.recipes["iron-gear-wheel"].productivity_bonus = 0.25
+    local am = surface.create_entity{ name = "assembling-machine-2", position = { 0, 0 }, force = force }
+    am.set_recipe("iron-gear-wheel")
+    local info = context.describe(am)
+    check(info and near(info.prod, 0.25) and near(info.research_prod, 0.25), "AM2 linked prod includes research", ser(info and { info.prod, info.research_prod }))
+    check(info and near(info.rate, 1.25 * 0.75 / 0.5), "AM2 gear rate 1.875/s", ser(info and info.rate))
+    local snap = snap_now()
+    local sol = calc.solve(info.product, info.rate, {
+        tech = snap, root_recipe = info.recipe, root_machine_name = info.machine_name,
+        root_machine_speed = info.speed, root_productivity = info.prod,
+    })
+    check(near(sol.machines["assembling-machine-2"], 1), "linked root machine counts exactly 1", ser(sol.machines))
+    force.recipes["iron-gear-wheel"].productivity_bonus = 0
+
+    -- Foundry: base +50% productivity, and the chain must use its real recipe.
+    local fo = surface.create_entity{ name = "foundry", position = { 10, 0 }, force = force }
+    fo.set_recipe("casting-iron")
+    info = context.describe(fo)
+    check(info and info.product == "iron-plate" and near(info.prod, 0.5), "foundry: casting-iron with +50% base prod", ser(info and { info.product, info.prod }))
+    check(info and near(info.rate, 3 * 4 / 3.2), "foundry iron rate 3.75/s", ser(info and info.rate))
+    local root_opts = { root_recipe = info.recipe, root_machine_name = info.machine_name,
+                        root_machine_speed = info.speed, root_productivity = info.prod }
+    sol = calc.solve(info.product, info.rate, root_opts)
+    check(near(sol.machines["foundry"] and sol.machines["foundry"] >= 1 and 1 or 0, 1), "foundry chain includes the linked foundry", ser(sol.machines))
+    check(sol.machines["stone-furnace"] == nil and sol.machines["electric-furnace"] == nil and sol.machines["steel-furnace"] == nil,
+        "foundry chain does not fall back to smelting", ser(sol.machines))
+    check((sol.raws["calcite"] or 0) > 0, "molten iron chain needs calcite", ser(sol.raws))
+    root_opts.tech = snap
+    sol = calc.solve(info.product, info.rate, root_opts)
+    check(sol.locked["molten-iron"] ~= nil, "molten iron locked at this research level", ser(sol.locked))
+
+    -- Drill: new + unpowered, so mining_target is nil; fallback finds the ore.
+    for x = 20, 26 do for y = -3, 3 do surface.create_entity{ name = "iron-ore", position = { x + 0.5, y + 0.5 }, amount = 50000 } end end
+    local dr = surface.create_entity{ name = "electric-mining-drill", position = { 23.5, 0.5 }, force = force }
+    force.mining_drill_productivity_bonus = 0.2
+    info = context.describe(dr)
+    check(info and info.product == "iron-ore", "unpowered drill target found via mining area", ser(info))
+    check(info and near(info.rate, 0.5 * 1 / 1 * 1.2), "drill rate includes mining productivity", ser(info and info.rate))
+    sol = calc.solve(info.product, info.rate, { root_machine_name = info.machine_name,
+        root_machine_speed = info.speed, root_productivity = info.prod })
+    check(near(sol.machines["electric-mining-drill"], 1), "linked drill counts exactly 1", ser(sol.machines))
+    force.mining_drill_productivity_bonus = 0
+
+    -- Uranium: 1 sulfuric acid per mining cycle (fluid_amount / 10), measured in-engine.
+    for x = 30, 36 do for y = -3, 3 do surface.create_entity{ name = "uranium-ore", position = { x + 0.5, y + 0.5 }, amount = 50000 } end end
+    local ud = surface.create_entity{ name = "electric-mining-drill", position = { 33.5, 0.5 }, force = force }
+    info = context.describe(ud)
+    sol = calc.solve(info.product, info.rate, { root_machine_name = info.machine_name,
+        root_machine_speed = info.speed, root_productivity = info.prod })
+    local acid = sol.root.children[1]
+    check(acid and acid.name == "sulfuric-acid" and near(acid.rate, 0.25), "uranium drill needs 0.25 acid/s", ser(acid and { acid.name, acid.rate }))
+
+    -- Pumpjack on a 200% yield well.
+    local crude = prototypes.entity["crude-oil"]
+    surface.create_entity{ name = "crude-oil", position = { -20.5, -20.5 }, amount = crude.normal_resource_amount * 2 }
+    local pj = surface.create_entity{ name = "pumpjack", position = { -20.5, -20.5 }, force = force }
+    info = context.describe(pj)
+    check(info and info.product == "crude-oil" and near(info.yield, 2) and near(info.rate, 20), "pumpjack at 200% yields 20/s", ser(info and { info.product, info.yield, info.rate }))
+    sol = calc.solve(info.product, info.rate, { root_machine_name = info.machine_name,
+        root_machine_speed = info.speed, root_productivity = info.prod, root_yield = info.yield })
+    check(near(sol.machines["pumpjack"], 1), "linked pumpjack counts exactly 1", ser(sol.machines))
+
+    -- Furnace that will go idle: checked again later via previous_recipe.
+    ent.furnace = surface.create_entity{ name = "stone-furnace", position = { 0, 15 }, force = force }
+    ent.furnace.insert{ name = "iron-ore", count = 1 }
+    ent.furnace.insert{ name = "coal", count = 2 }
+
+    local u = tech.unlock_for_entity(force, "assembling-machine-3")
+    check(u ~= nil, "AM3 unlock technology found", ser(u))
+end
+
+local function phase_idle_furnace()
+    local f = ent.furnace
+    local r = f.get_recipe()
+    local info = context.describe(f)
+    line("INFO idle furnace get_recipe=" .. tostring(r and r.name) .. " info=" .. ser(info and { info.product, info.from_prev, info.error }))
+    check(info and info.product == "iron-plate", "idle furnace still reports iron plates (previous recipe)", ser(info))
+end
+
+-- ───── phase 4: everything researched ─────
+local function phase_all()
+    force.research_all_technologies()
+    local snap = snap_now()
+    -- Infinite technologies never report researched, so this is informational.
+    line("INFO all: researched " .. snap.researched .. "/" .. snap.total)
+    check(snap.researched > snap.total * 0.8, "nearly every technology researched")
+    for _, item in ipairs({ "electronic-circuit", "processing-unit", "low-density-structure", "rocket-part",
+                            "holmium-plate", "tungsten-plate", "space-science-pack" }) do
+        local sol = calc.solve(item, 1, { tech = snap })
+        check(next(sol.locked) == nil, "all researched: " .. item .. " has no locked inputs", ser(sol.locked))
+    end
+    local sol = calc.solve("electronic-circuit", 1, { tech = snap })
+    check((sol.machines["electromagnetic-plant"] or 0) > 0, "all researched: circuits move to the EM plant", ser(sol.machines))
+    local locked = sweep("all", snap)
+    line("INFO products still showing locked inputs with everything researched: " .. locked)
+
+    -- Rough cost of a deep solve (logged to factorio-current.log).
+    local prof = helpers.create_profiler()
+    for _ = 1, 20 do calc.solve("space-science-pack", 1, { tech = snap }) end
+    prof.stop()
+    prof.divide(20)
+    log({ "", "fhud-test: solve(space-science-pack) average ", prof })
+end
+
+script.on_event(defines.events.on_tick, function(event)
+    if event.tick == 2 then
+        guarded("setup", setup_world)
+        guarded("phase_fresh", phase_fresh)
+        guarded("phase_mid", phase_mid)
+        guarded("phase_entities", phase_entities)
+        flush()
+    elseif event.tick == 600 then
+        guarded("phase_idle_furnace", phase_idle_furnace)
+        guarded("phase_all", phase_all)
+        line("DONE")
+        flush()
+    end
+end)

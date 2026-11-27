@@ -59,7 +59,10 @@ cat "$RESULT"
 grep -h "fhud-test:" "$WORK/user/factorio-current.log" | sed 's/^ *[0-9.]* Script [^:]*: *//' || true
 
 # Python side: the BOM model on its own, then every Lua export recomputed in Python.
-PY="${PYTHON:-python3}"
+# The project venv has networkx + graphviz (pip install -e .); fall back to python3.
+DEFAULT_PY="python3"
+[ -x "$ROOT/.venv/bin/python" ] && DEFAULT_PY="$ROOT/.venv/bin/python"
+PY="${PYTHON:-$DEFAULT_PY}"
 echo "--- Python BOM model (game-free) ---"
 "$PY" "$ROOT/scripts/smoke_bom.py" > "$WORK/bom-smoke.txt" 2>&1 || true
 grep -E '^(FAIL|ALL|[0-9]+ FAILURES)' "$WORK/bom-smoke.txt" || tail -5 "$WORK/bom-smoke.txt"

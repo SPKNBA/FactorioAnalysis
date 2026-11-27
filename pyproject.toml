@@ -9,6 +9,8 @@ description = "Always-on-top HUD + ratio calculator for Factorio: Space Age"
 requires-python = ">=3.11"
 dependencies = [
     "PyQt6>=6.7",
+    "networkx>=3.4",    # product structure graph algorithms (factorio_hud.bom)
+    "graphviz>=0.20",   # flow-graph drawing (factorio_hud.flowgraph); needs the Graphviz `dot` binary
 ]
 
 [project.scripts]

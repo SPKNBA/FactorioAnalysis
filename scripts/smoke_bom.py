@@ -14,6 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from factorio_hud.bom import ProductStructure, to_fraction  # noqa: E402
+from factorio_hud import flowgraph  # noqa: E402
 
 failures = 0
 
@@ -113,6 +114,30 @@ except ValueError:
     check(True, "unknown schema rejected")
 check(diamond.parts["E"].children == [] and diamond.parts["D"].op.byproducts == (),
       "empty Lua arrays exported as {} load as empty lists")
+
+# ── networkx: the structure is a real graph ──
+import networkx as nx  # noqa: E402
+check(isinstance(diamond.graph, nx.DiGraph) and nx.is_directed_acyclic_graph(diamond.dag), "structure is a networkx DiGraph; BOM view is a DAG")
+check(diamond.low_level_codes() == {"T": 0, "A": 1, "B": 1, "D": 2, "E": 3}, "LLC = topological generations (longest path from top)", diamond.low_level_codes())
+check(diamond.used_in("E") == {"T", "A", "B", "D"} and diamond.components_of("A") == {"D", "E"}, "multi-level implosion / explosion via ancestors / descendants")
+check(loop.loops() == [["T", "X"]] or loop.loops() == [["X", "T"]], "loops() finds the T <-> X cycle (simple_cycles)", loop.loops())
+check(not nx.is_directed_acyclic_graph(loop.graph) and nx.is_directed_acyclic_graph(loop.dag), "full graph has the loop; the BOM view drops the closing edge")
+fg = diamond.flow_graph(2)
+check(fg.has_edge("D", "A") and math.isclose(fg["D"]["A"]["flow"], 12) and math.isclose(fg["D"]["B"]["flow"], 8)
+      and math.isclose(fg.nodes["D"]["rate"], 20), "flow graph: D->A 12/s + D->B 8/s = D 20/s", dict(fg["D"]))
+check(all(math.isclose(sum(d["flow"] for _, _, d in fg.in_edges(n, data=True)), fg.nodes[n]["rate"] * diamond.parts[n].children[0].qty_per)
+          for n in ("A", "B", "D")), "flow conservation: inflow to each step = its rate x qty_per")
+
+# ── node view (Graphviz dot) ──
+svg = flowgraph.render_svg(diamond, 2)
+check(svg.startswith("<svg") and svg.count('class="node') == 5 and svg.count('class="edge') == 5,
+      "Graphviz SVG: 5 nodes, 5 flow arrows for the diamond", (svg.count('class="node'), svg.count('class="edge')))
+pos = flowgraph.layout_positions(diamond, 2)
+check(pos["E"][0] < pos["D"][0] < pos["A"][0] < pos["T"][0], "dot layout runs left to right: source E ... top T", pos)
+check('class="edge loop"' in flowgraph.render_svg(loop, 1), "loop edges are drawn dashed")
+page = flowgraph.render_html(ec, 15)
+check(page.startswith("<!doctype html>") and "prefers-color-scheme: dark" in page and "15.0/s" in page and "<svg" in page,
+      "HTML page is self-contained with light/dark themes")
 
 print("ALL BOM SMOKE CHECKS PASSED" if failures == 0 else f"{failures} FAILURES")
 sys.exit(1 if failures else 0)

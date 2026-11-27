@@ -65,7 +65,9 @@ your research setting. It writes it, with the requirements at the given rate, th
 ratios per 1/s and the perfect whole-machine ratio, to
 `script-output/factorio-hud/bom-<item>.json`. Read it with
 `python -m factorio_hud.bom electronic-circuit --inputs iron-ore=15,copper-ore=15`
-(run from the repo with `PYTHONPATH=src`). See [docs/product-structure.md](../../docs/product-structure.md).
+(run from the repo with `PYTHONPATH=src`). For a drawn node view (a left-to-right pipeline graph:
+sources on the left, arrows sized by flow rate, loops dashed; laid out by Graphviz), run
+`python -m factorio_hud.flowgraph electronic-circuit --open`. See [docs/product-structure.md](../../docs/product-structure.md).
 
 ## Install
 

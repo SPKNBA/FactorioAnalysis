@@ -18,6 +18,13 @@ the foundation for a future flow engine:
     ps.perfect_ratio()                 # smallest all-whole-machines build
     ps.output_from_inputs({"iron-ore": 15, "copper-ore": 15})
     ps.validate()                      # structural invariants
+    ps.graph / ps.dag                  # networkx DiGraph (all edges) / loop-free view
+    ps.flow_graph(15)                  # material flow child -> parent with rates (flow-engine input)
+    ps.loops()                         # every recipe loop (networkx.simple_cycles)
+
+Graph algorithms come from networkx: processing order (topological sort), low-level
+codes (topological generations == longest path from the top), where-used
+(predecessors), pegging (all simple paths), loops (simple cycles) and the DAG checks.
 
 Model (standard MRP terms):
     part       one item master entry per item/fluid, however many parents use it;
@@ -46,8 +53,11 @@ import json
 import math
 import sys
 from dataclasses import dataclass, field
+from itertools import islice
 from pathlib import Path
 from typing import Any, Iterable
+
+import networkx as nx
 
 SCHEMA = 1
 EXPORT_DIR = Path.home() / "Library" / "Application Support" / "factorio" / "script-output" / "factorio-hud"
@@ -185,6 +195,25 @@ class ProductStructure:
         self.meta = meta or {}
         self.depth = max((p.llc for p in parts.values()), default=0)
 
+        # parent -> child (structure direction). Duplicate lines for the same child
+        # (rare) are merged by summing qty_per, which explodes identically.
+        g = nx.DiGraph(top=top)
+        for p in parts.values():
+            g.add_node(p.name, kind=p.kind, llc=p.llc, type=p.type)
+        for p in parts.values():
+            for e in p.children:
+                if g.has_edge(p.name, e.child):
+                    g[p.name][e.child]["qty_per"] += e.qty_per
+                else:
+                    g.add_edge(p.name, e.child, qty_per=e.qty_per, cycle=e.cycle)
+        self.graph: nx.DiGraph = g
+        # Loop-free view: the BOM proper (a DAG rooted at the top item).
+        self.dag: nx.DiGraph = nx.subgraph_view(g, filter_edge=lambda u, v: not g[u][v]["cycle"])
+        try:
+            self.order: list[str] = list(nx.lexicographical_topological_sort(self.dag))
+        except nx.NetworkXUnfeasible:      # not a DAG; validate() reports it
+            self.order = list(topo)
+
     # ── loading ──
 
     @classmethod
@@ -231,14 +260,14 @@ class ProductStructure:
     def explode(self, demand: float) -> Explosion:
         req: dict[str, float] = {self.top: demand}
         external: dict[str, float] = {}
-        for name in self.topo:
+        for name in self.order:
             q = req.get(name, 0.0)
-            for e in self.parts[name].children:
-                add = q * e.qty_per
-                if e.cycle:
-                    external[e.child] = external.get(e.child, 0.0) + add
+            for child, attrs in self.graph[name].items():
+                add = q * attrs["qty_per"]
+                if attrs["cycle"]:
+                    external[child] = external.get(child, 0.0) + add
                 else:
-                    req[e.child] = req.get(e.child, 0.0) + add
+                    req[child] = req.get(child, 0.0) + add
 
         machines: dict[str, float] = {}
         part_machines: dict[str, float] = {}
@@ -277,25 +306,52 @@ class ProductStructure:
     # ── navigation ──
 
     def where_used(self, name: str) -> list[BomLine]:
-        p = self.parts.get(name)
-        return list(p.parents) if p else []
+        """Single-level implosion: the parents that consume `name` (loop edges excluded)."""
+        if name not in self.dag:
+            return []
+        return [BomLine(parent, name, self.graph[parent][name]["qty_per"])
+                for parent in self.dag.predecessors(name)]
+
+    def used_in(self, name: str) -> set[str]:
+        """Multi-level implosion: every part that `name` ends up in (networkx ancestors)."""
+        return nx.ancestors(self.dag, name) if name in self.dag else set()
+
+    def components_of(self, name: str) -> set[str]:
+        """Every part below `name` in the structure (networkx descendants)."""
+        return nx.descendants(self.dag, name) if name in self.dag else set()
 
     def pegging(self, name: str, limit: int = 100) -> list[list[str]]:
-        """Paths from the top down to `name` (who ultimately consumes this part)."""
-        paths: list[list[str]] = []
+        """Paths from the top down to `name`: why this part is needed (all simple paths)."""
+        if name not in self.dag:
+            return []
+        if name == self.top:
+            return [[self.top]]
+        return [list(p) for p in islice(nx.all_simple_paths(self.dag, self.top, name), limit)]
 
-        def up(n: str, tail: list[str]) -> None:
-            if len(paths) >= limit:
-                return
-            if n == self.top:
-                paths.append([n, *tail])
-                return
-            for e in self.parts[n].parents:
-                up(e.parent, [n, *tail])
+    def low_level_codes(self) -> dict[str, int]:
+        """LLC from the graph: topological generation == longest path from the top."""
+        return {n: i for i, gen in enumerate(nx.topological_generations(self.dag)) for n in gen}
 
-        if name in self.parts:
-            up(name, [])
-        return paths
+    def loops(self) -> list[list[str]]:
+        """Every recipe loop in the full structure (networkx simple_cycles)."""
+        return [list(c) for c in nx.simple_cycles(self.graph)]
+
+    def flow_graph(self, rate: float) -> nx.DiGraph:
+        """Material flow at `rate`: edges child -> parent with the flow in units/s.
+
+        Nodes carry rate, kind, machine and machines (count). Loop edges keep
+        cycle=True. This is the network a flow engine optimises over.
+        """
+        x = self.explode(rate)
+        f = nx.DiGraph(top=self.top, rate=rate)
+        for name, p in self.parts.items():
+            f.add_node(name, kind=p.kind, rate=x.requirements.get(name, 0.0),
+                       machine=p.op.machine if p.op else None,
+                       machines=x.part_machines.get(name), llc=p.llc)
+        for parent, child, attrs in self.graph.edges(data=True):
+            flow = x.requirements.get(parent, 0.0) * attrs["qty_per"]
+            f.add_edge(child, parent, flow=flow, qty_per=attrs["qty_per"], cycle=attrs["cycle"])
+        return f
 
     def indented(self, max_rows: int = 500) -> list[IndentedRow]:
         rows: list[IndentedRow] = []
@@ -327,7 +383,7 @@ class ProductStructure:
         x = self.explode(1.0)
         steps: list[tuple[str, str, int, int]] = []
         lcm_d, gcd_n = 1, 0
-        for name in self.topo:
+        for name in self.order:
             p = self.parts[name]
             m = x.part_machines.get(name)
             if m is None or m <= 1e-12 or p.op is None or p.op.machine == "character":
@@ -379,6 +435,20 @@ class ProductStructure:
             problems.append("top part llc != 0")
         if sorted(self.topo) != sorted(self.parts):
             problems.append("topological order does not list every part exactly once")
+        # Graph-theory checks (networkx): the BOM proper must be a DAG rooted at the top,
+        # every part reachable from it, and the exported LLCs must equal the generations.
+        if not nx.is_directed_acyclic_graph(self.dag):
+            problems.append("non-loop edges contain a cycle (the BOM is not a DAG)")
+        else:
+            unreachable = set(self.parts) - nx.descendants(self.dag, self.top) - {self.top}
+            if unreachable:
+                problems.append(f"parts not reachable from the top: {sorted(unreachable)}")
+            if self.dag.in_degree(self.top) != 0:
+                problems.append("the top part has a parent")
+            llc = self.low_level_codes()
+            for n, p in self.parts.items():
+                if n in llc and llc[n] != p.llc:
+                    problems.append(f"{n}: exported llc {p.llc} != longest path from top {llc[n]}")
         pos = {n: i for i, n in enumerate(self.topo)}
         for p in self.parts.values():
             if p.kind in ("manufactured", "mined") and p.op is None:

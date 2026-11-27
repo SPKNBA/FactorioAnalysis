@@ -45,7 +45,8 @@ Factorio-specific extensions:
 |---|---|
 | `mod/factorio-hud-bridge/scripts/bom.lua` | **Runtime engine.** Builds the structure in-game from live prototypes, research and the hovered machine. |
 | `/fhud-bom <item> [rate]` | Exports it to `script-output/factorio-hud/bom-<item>.json` |
-| `src/factorio_hud/bom.py` | **Reference model** for offline analysis; same operations plus pegging and reports |
+| `src/factorio_hud/bom.py` | **Reference model** for offline analysis, built on **networkx**. The structure is an `nx.DiGraph`. Processing order, LLCs (topological generations), where-used (predecessors), multi-level implosion and explosion (ancestors and descendants), pegging (all simple paths), loops (simple cycles) and the DAG checks all come from networkx. `flow_graph(rate)` gives the material-flow network (child → parent with rates) for a flow engine |
+| `src/factorio_hud/flowgraph.py` | **Node view.** Draws the flow network as a left-to-right pipeline with **Graphviz `dot`** (layered layout, crossing minimisation, spline edges). It writes a self-contained HTML page: `python -m factorio_hud.flowgraph <item> --open` |
 | `scripts/check_bom.py` | Recomputes every exported number in Python and compares |
 | `scripts/smoke_bom.py` | Game-free tests of the model's edge cases |
 | `tests/fhud-test` | In-engine tests: structure invariants, explosion == the HUD's calculator for every product, exports |
@@ -113,5 +114,7 @@ Notes for readers of the file:
 - **No planet context.** Resources are preferred over recipes, so sulfuric acid shows
   as *mined* (Vulcanus geysers) even when you'd make it chemically on Nauvis. Recipe
   and building surface conditions aren't applied yet.
+- **Python needs** `networkx` and `graphviz` (in `pyproject.toml`) plus the Graphviz `dot` binary
+  (`brew install graphviz`) for the node view.
 - **Normal quality** for machines in the chain. The hovered (root) machine uses its
   real speed.

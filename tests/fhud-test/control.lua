@@ -231,6 +231,7 @@ local function phase_bom_mid()
     export_bom("ideal", "uranium-235", { root_recipe = kv, root_machine_name = "centrifuge",
                                          root_machine_speed = 1, root_productivity = 0 }, 1)
     export_bom("ideal", "lubricant", {}, 10)
+    export_bom("mid", "automation-science-pack", { tech = snap }, 1)
     export_bom("mid", "inserter", { tech = snap }, 1)
 
     -- The real /fhud-bom code path, through the mod's remote interface.

@@ -115,6 +115,19 @@ except ValueError:
 check(diamond.parts["E"].children == [] and diamond.parts["D"].op.byproducts == (),
       "empty Lua arrays exported as {} load as empty lists")
 
+# ── expanded locked parts (shown with what they'll take once researched) ──
+xl = structure("T", [
+    part("T", "locked", 0, [("A", 2, False)], op=op("asm", 1.0), lock={"reason": "recipe", "recipe": "t"}),
+    part("A", "manufactured", 1, [("ore", 1, False)], op=op("furnace", 2.0)),
+    part("ore", "raw", 2),
+], ["T", "A", "ore"])
+xx = xl.explode(1)
+check(xl.validate() == [], "a locked part with a routing may have children", xl.validate())
+check("T" in xx.locked and "T" not in xx.inputs and math.isclose(xx.inputs["ore"], 2) and math.isclose(xx.machines["asm"], 1),
+      "expanded locked part: listed as locked, demand flows to its children, its machines count", (xx.inputs, xx.machines))
+dead = structure("T", [part("T", "locked", 0, lock={"reason": "recipe"})], ["T"])
+check(dead.explode(1).inputs == {"T": 1}, "a dead-end locked part is still a bill-of-inputs line")
+
 # ── networkx: the structure is a real graph ──
 import networkx as nx  # noqa: E402
 check(isinstance(diamond.graph, nx.DiGraph) and nx.is_directed_acyclic_graph(diamond.dag), "structure is a networkx DiGraph; BOM view is a DAG")

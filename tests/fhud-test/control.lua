@@ -110,13 +110,18 @@ local function bom_sweep(label, snap)
     local compared, mismatches, cyclic, cyclic_same, errors = 0, 0, 0, 0, 0
     local function one(name, t, mode)
         local ok, err = pcall(function()
-            local s = bom.build(name, { tech = t })
+            local s = bom.build(name, { tech = t, expand_locked = (mode == "expanded") })
             local bad = bom_invariants(s)
             if bad then
                 errors = errors + 1
                 line("FAIL bom invariants [" .. label .. "/" .. mode .. "] " .. name .. ": " .. bad)
             end
             local x = bom.explode(s, 1)
+            if mode == "expanded" then         -- no solver equivalent; invariants + export only
+                local json = helpers.table_to_json(bom.serialize(s, 1))
+                if #json < 10 then error("empty JSON export") end
+                return
+            end
             local sol = calc.solve(name, 1, { tech = t })
             local same = same_map(x.machines, sol.machines) and same_map(x.raws, sol.raws)
                 and same_map(x.byproducts, sol.byproducts) and same_map(locked_rates(x.locked), locked_rates(sol.locked))
@@ -151,6 +156,7 @@ local function bom_sweep(label, snap)
             if calc.has_recipe_or_resource(name) then
                 one(name, snap, "research")
                 one(name, nil, "ideal")
+                one(name, snap, "expanded")
             end
         end
     end
@@ -322,6 +328,18 @@ local function phase_fresh()
 
     sweep("fresh", snap)
     export_bom("fresh", "electronic-circuit", { tech = snap }, 1)
+
+    -- Nothing researched: red science is locked, but the structure still shows (expand_locked).
+    local plain = bom.build("automation-science-pack", { tech = snap })
+    local full = export_bom("fresh-expanded", "automation-science-pack", { tech = snap, expand_locked = true }, 1)
+    local fx = bom.explode(full, 1)
+    check(#plain.order == 1 and #full.order >= 5 and full.parts["automation-science-pack"].kind == "locked"
+        and #full.parts["automation-science-pack"].children == 2,
+        "locked red science expands to its full structure (copper plate + gear ...)", ser({ #plain.order, #full.order }))
+    check(fx.locked["automation-science-pack"] ~= nil and fx.inputs["automation-science-pack"] == nil
+        and (fx.raws["iron-ore"] or 0) > 0 and bom_invariants(full) == nil,
+        "expanded: still listed as locked, not an outside input; ore demand flows through", ser({ fx.inputs, fx.locked }))
+    bom_sweep("fresh", snap)
     export_bom("fresh", "iron-gear-wheel", { tech = snap }, 1)
 end
 

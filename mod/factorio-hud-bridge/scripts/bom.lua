@@ -54,6 +54,9 @@ end
 function M.build(top, opts)
     opts = opts or {}
     local tech = opts.tech
+    -- expand_locked: keep building below a locked part with the recipe / building it
+    -- would use once researched (marked kind = "locked"), so the whole structure shows.
+    local expand = opts.expand_locked == true
     local parts, order, on_stack = {}, {}, {}
     local s = { top = top, parts = parts, order = order, use_research = tech ~= nil, cycles = 0 }
 
@@ -64,9 +67,13 @@ function M.build(top, opts)
         return p
     end
 
+    local function lock_info(reason, recipe, machine)
+        return { reason = reason, recipe = recipe and recipe.name or nil, machine = machine and machine.name or nil }
+    end
+
     local function lock(p, reason, recipe, machine)
         p.kind = "locked"
-        p.lock = { reason = reason, recipe = recipe and recipe.name or nil, machine = machine and machine.name or nil }
+        p.lock = lock_info(reason, recipe, machine)
     end
 
     local visit -- forward
@@ -97,9 +104,13 @@ function M.build(top, opts)
         if per_action <= 0 then per_action = 1 end
 
         local needs_fluid = mp.required_fluid ~= nil and (mp.fluid_amount or 0) > 0
+        local pending = nil
         if tech and needs_fluid and not tech.mining_with_fluid then
-            lock(p, "fluid-mining")
-            return
+            if not expand then
+                lock(p, "fluid-mining")
+                return
+            end
+            pending = lock_info("fluid-mining")
         end
 
         local drill, speed, prod
@@ -112,6 +123,10 @@ function M.build(top, opts)
         else
             local hint
             drill, speed, prod, hint = calculator.pick_drill(resource, tech)
+            if not drill and tech and hint and expand then
+                pending = pending or lock_info("machine", nil, hint)
+                drill, speed, prod = calculator.pick_drill(resource, nil)
+            end
             if not drill then
                 if tech and hint then
                     lock(p, "machine", nil, hint)
@@ -133,6 +148,10 @@ function M.build(top, opts)
             rate_per_machine = speed * out / mp.mining_time,
             byproducts = {},
         }
+        if pending then
+            p.kind = "locked"
+            p.lock = pending
+        end
         if needs_fluid then
             link(p, mp.required_fluid, (mp.fluid_amount / 10) / out)
         end
@@ -148,6 +167,7 @@ function M.build(top, opts)
         on_stack[name] = true
 
         local recipe, hint
+        local pending = nil
         if is_root and opts.root_recipe then
             recipe = opts.root_recipe
         else
@@ -160,6 +180,10 @@ function M.build(top, opts)
             recipe, hint = calculator.pick_recipe(name, tech)
         end
 
+        if not recipe and hint and expand then
+            pending = lock_info("recipe", hint)
+            recipe = hint
+        end
         if not recipe then
             if hint then lock(p, "recipe", hint) else p.note = "no recipe" end
             on_stack[name] = nil
@@ -181,6 +205,10 @@ function M.build(top, opts)
         else
             local machine_prod, mhint
             machine, speed, machine_prod, mhint = calculator.pick_crafter(recipe, tech)
+            if not machine and tech and mhint and expand then
+                pending = pending or lock_info("machine", recipe, mhint)
+                machine, speed, machine_prod = calculator.pick_crafter(recipe, nil)
+            end
             if not machine then
                 if tech and mhint then
                     lock(p, "machine", recipe, mhint)
@@ -202,7 +230,8 @@ function M.build(top, opts)
             return
         end
 
-        p.kind = "manufactured"
+        p.kind = pending and "locked" or "manufactured"
+        p.lock = pending
         p.op = {
             recipe = recipe.name, machine = machine.name, speed = speed, productivity = prod,
             cycle_time = recipe.energy / speed,
@@ -281,6 +310,16 @@ function M.explode(s, demand)
             end
         elseif p.kind == "locked" then
             locked[name] = { rate = q, reason = p.lock.reason, recipe = p.lock.recipe, machine = p.lock.machine }
+            local op = p.op            -- expanded (expand_locked): what it will take once researched
+            if op and op.rate_per_machine > 0 then
+                local m = q / op.rate_per_machine
+                machines[op.machine] = (machines[op.machine] or 0) + m
+                part_machines[name] = m
+                for _, bp in ipairs(op.byproducts) do
+                    byproducts[bp.name] = (byproducts[bp.name] or 0) + q * bp.per_unit
+                end
+                if op.resource then raws[name] = (raws[name] or 0) + q end
+            end
         else
             raws[name] = (raws[name] or 0) + q
         end
@@ -291,7 +330,12 @@ function M.explode(s, demand)
     -- Bill of inputs: everything that has to enter the structure from outside.
     local inputs = {}
     for name, q in pairs(raws) do inputs[name] = q end
-    for name, l in pairs(locked) do inputs[name] = (inputs[name] or 0) + l.rate end
+    for name, l in pairs(locked) do
+        -- a dead-end locked part must come from outside; an expanded one is made from its children
+        if #s.parts[name].children == 0 and not s.parts[name].op then
+            inputs[name] = (inputs[name] or 0) + l.rate
+        end
+    end
 
     return {
         requirements = req, machines = machines, part_machines = part_machines, raws = raws,

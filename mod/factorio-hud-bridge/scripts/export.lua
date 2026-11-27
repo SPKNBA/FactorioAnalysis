@@ -27,7 +27,8 @@ function M.write(name, rate, player, extra)
     local use_tech = not (st and st.use_tech == false)
     local force = player and player.force or game.forces.player
 
-    local opts = { tech = use_tech and tech.get(force) or nil }
+    -- expand_locked: show the whole structure even where research is missing.
+    local opts = { tech = use_tech and tech.get(force) or nil, expand_locked = true }
     local root = extra.root
     if root then
         opts.root_recipe = root.recipe and prototypes.recipe[root.recipe] or nil

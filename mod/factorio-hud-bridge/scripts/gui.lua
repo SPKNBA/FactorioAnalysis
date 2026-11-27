@@ -741,7 +741,9 @@ local function refresh(player, force_redraw)
 
     if st.view == "structure" then
         for _, name in ipairs(TOTALS_SECTIONS) do scroll[name].clear() end
-        local s = bom.build(product, solve_opts)
+        local bom_opts = { expand_locked = true }
+        for k, v in pairs(solve_opts) do bom_opts[k] = v end
+        local s = bom.build(product, bom_opts)
         local x = bom.explode(s, rate)
         render_tree(scroll.fhud_tree, s, x, rate, st.collapsed)
         local n_locked = render_locked(scroll.fhud_locked, x, force)

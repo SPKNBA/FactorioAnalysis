@@ -41,6 +41,8 @@ KIND_CLASS = {"manufactured": "made", "mined": "mined", "raw": "raw", "locked": 
 
 
 def pretty(name: str) -> str:
+    if name == "character":          # the "machine" for steps you craft by hand
+        return "Hand-crafting"
     return name.replace("-", " ").capitalize()
 
 

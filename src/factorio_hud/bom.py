@@ -289,6 +289,15 @@ class ProductStructure:
                     byproducts[bp] = byproducts.get(bp, 0.0) + q * per_unit
             elif p.kind == "locked":
                 locked[name] = {"rate": q, **(p.lock or {})}
+                op = p.op           # expanded locked part: what it will take once researched
+                if op is not None and op.rate_per_machine > 0:
+                    m = q / op.rate_per_machine
+                    machines[op.machine] = machines.get(op.machine, 0.0) + m
+                    part_machines[name] = m
+                    for bp, per_unit in op.byproducts:
+                        byproducts[bp] = byproducts.get(bp, 0.0) + q * per_unit
+                    if op.resource:
+                        raws[name] = raws.get(name, 0.0) + q
             else:
                 raws[name] = raws.get(name, 0.0) + q
         for name, q in external.items():
@@ -296,7 +305,9 @@ class ProductStructure:
 
         inputs = dict(raws)
         for name, info in locked.items():
-            inputs[name] = inputs.get(name, 0.0) + info["rate"]
+            p = self.parts[name]
+            if not p.children and p.op is None:      # dead end: has to come from outside
+                inputs[name] = inputs.get(name, 0.0) + info["rate"]
         return Explosion(demand, req, machines, part_machines, raws, byproducts, locked, external, inputs)
 
     def ratios(self) -> Explosion:
@@ -455,8 +466,8 @@ class ProductStructure:
                 problems.append(f"{p.name}: {p.kind} part without an operation")
             if p.kind == "locked" and not p.lock:
                 problems.append(f"{p.name}: locked part without lock info")
-            if p.kind in ("raw", "locked") and p.children:
-                problems.append(f"{p.name}: {p.kind} part has children")
+            if p.children and (p.kind == "raw" or (p.kind == "locked" and p.op is None)):
+                problems.append(f"{p.name}: {p.kind} part has children but no operation")
             for e in p.children:
                 if e.child not in self.parts:
                     problems.append(f"{p.name} -> {e.child}: unknown child")

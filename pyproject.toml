@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "factorio-hud"
+version = "0.1.0"
+description = "Always-on-top HUD + ratio calculator for Factorio: Space Age"
+requires-python = ">=3.11"
+dependencies = [
+    "PyQt6>=6.7",
+]
+
+[project.scripts]
+factorio-hud = "factorio_hud.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

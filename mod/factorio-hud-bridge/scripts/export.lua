@@ -9,6 +9,7 @@
 -- Uses the player's "Use my research" setting (research on when there's no player).
 
 local bom = require("scripts.bom")
+local context = require("scripts.context")
 local tech = require("scripts.tech")
 
 local M = {}
@@ -28,7 +29,10 @@ function M.write(name, rate, player, extra)
     local force = player and player.force or game.forces.player
 
     -- expand_locked: show the whole structure even where research is missing.
-    local opts = { tech = use_tech and tech.get(force) or nil, expand_locked = true }
+    local surface = player and player.surface or game.surfaces["nauvis"]
+    local resources, planet = context.planet_resources(surface)
+    local opts = { tech = use_tech and tech.get(force) or nil, expand_locked = true,
+                   resources = resources, planet = planet }
     local root = extra.root
     if root then
         opts.root_recipe = root.recipe and prototypes.recipe[root.recipe] or nil
@@ -53,8 +57,8 @@ function M.write(name, rate, player, extra)
     helpers.write_file(path, json, false, for_player)
     if extra.live then helpers.write_file(M.LIVE_FILE, json, false, for_player) end
 
-    return path, string.format("[Factorio HUD] %s @ %g/s: %d parts, %d levels, %d loop(s), %s research -> %s",
-        name, rate, #s.order, s.depth + 1, s.cycles, use_tech and "using your" or "ignoring",
+    return path, string.format("[Factorio HUD] %s @ %g/s on %s: %d parts, %d levels, %d loop(s), %s research -> %s",
+        name, rate, planet, #s.order, s.depth + 1, s.cycles, use_tech and "using your" or "ignoring",
         extra.live and "live web view" or ("script-output/" .. path))
 end
 

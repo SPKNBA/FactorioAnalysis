@@ -24,7 +24,8 @@
 --
 --   build(top, opts)        opts: same as calculator.solve (tech, root_recipe,
 --                           root_machine_name, root_machine_speed,
---                           root_productivity, root_yield)
+--                           root_productivity, root_yield, resources)
+--                           plus planet = name, recorded in the export
 --   explode(s, demand)      -> { requirements, machines, part_machines, raws,
 --                                byproducts, locked, external, inputs }
 --   where_used(s, name)     -> { {parent, qty_per}, ... }   (single-level implosion)
@@ -58,7 +59,7 @@ function M.build(top, opts)
     -- would use once researched (marked kind = "locked"), so the whole structure shows.
     local expand = opts.expand_locked == true
     local parts, order, on_stack = {}, {}, {}
-    local s = { top = top, parts = parts, order = order, use_research = tech ~= nil, cycles = 0 }
+    local s = { top = top, parts = parts, order = order, use_research = tech ~= nil, cycles = 0, planet = opts.planet }
 
     local function new_part(name)
         local p = { name = name, type = part_type(name), kind = "raw", llc = 0, children = {}, parents = {} }
@@ -171,13 +172,14 @@ function M.build(top, opts)
         if is_root and opts.root_recipe then
             recipe = opts.root_recipe
         else
-            local resource = calculator.resource_for(name)
+            local resource, imported
+            resource, recipe, hint, imported = calculator.pick_source(name, tech, opts.resources)
             if resource then
                 mined(p, resource, is_root)
+                if imported and p.kind == "mined" then p.note = "not on this planet (imported)" end
                 on_stack[name] = nil
                 return
             end
-            recipe, hint = calculator.pick_recipe(name, tech)
         end
 
         if not recipe and hint and expand then
@@ -490,7 +492,7 @@ function M.serialize(s, demand)
         }
     end
     local out = {
-        schema = M.SCHEMA, top = s.top, use_research = s.use_research,
+        schema = M.SCHEMA, top = s.top, use_research = s.use_research, planet = s.planet,
         depth = s.depth, cycles = s.cycles, topo = s.topo, parts = parts,
     }
     local function pack(x, d)

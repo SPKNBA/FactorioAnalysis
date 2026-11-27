@@ -16,6 +16,10 @@
 --   root_machine_speed effective crafting / mining speed of the root machine
 --   root_productivity  total productivity of the root machine (already capped)
 --   root_yield         multiplier on the root drill's per-cycle output (infinite resources)
+--   resources          set { [resource entity name] = true } that spawn on the player's planet
+--                      (context.planet_resources); nil = any resource. A product whose resource
+--                      isn't on this planet is made from its recipe instead (sulfuric acid on
+--                      Nauvis), and only shown as mined (imported) when nothing else makes it.
 --
 -- locked[x].reason is one of:
 --   "recipe"       no unlocked recipe makes x            (.recipe = best locked candidate)
@@ -47,7 +51,7 @@ local LOW_SCORE = -80   -- recycling / barrel recipes: only used when nothing el
 local producers_cache = nil        -- product -> { LuaRecipePrototype, ... }
 local crafters_by_cat_cache = nil  -- crafting category -> { LuaEntityPrototype, ... }
 local miners_by_cat_cache = nil    -- resource category -> { LuaEntityPrototype, ... }
-local resource_cache = nil         -- product -> resource LuaEntityPrototype
+local resource_cache = nil         -- product -> { resource LuaEntityPrototype, ... }
 local all_crafters = nil           -- every non-hidden crafting machine prototype
 local all_miners = nil             -- every non-hidden mining drill prototype
 
@@ -92,7 +96,12 @@ local function build_caches()
             local mp = ent.mineable_properties
             if mp and mp.minable and mp.products then
                 for _, p in pairs(mp.products) do
-                    if not resource_cache[p.name] then resource_cache[p.name] = ent end
+                    local list = resource_cache[p.name]
+                    if not list then
+                        list = {}
+                        resource_cache[p.name] = list
+                    end
+                    list[#list + 1] = ent
                 end
             end
         end
@@ -247,6 +256,31 @@ local function choose_recipe(product, tech)
     if hint then return nil, hint end
     if best_low then return best_low, nil end
     return nil, locked_low
+end
+
+-- Where a product comes from: (resource, nil, nil, imported) to mine it, or
+-- (nil, recipe, hint) to craft it (see choose_recipe for recipe/hint).
+-- `allowed` = resources on the player's planet (nil = any). A resource from another
+-- planet is only used when no real recipe exists (iron ore on Vulcanus), and then
+-- `imported` is true.
+local function choose_source(product, tech, allowed)
+    local list = resource_cache[product]
+    local elsewhere = nil
+    if list then
+        if allowed == nil then return list[1], nil, nil, false end
+        for _, r in ipairs(list) do
+            if allowed[r.name] then return r, nil, nil, false end
+        end
+        elsewhere = list[1]
+    end
+    local recipe, hint = choose_recipe(product, tech)
+    if elsewhere then
+        local cand = recipe or hint
+        if not cand or score_recipe(cand, product) <= LOW_SCORE then
+            return elsewhere, nil, nil, true
+        end
+    end
+    return nil, recipe, hint
 end
 
 -- ───── picking machines ─────
@@ -410,11 +444,11 @@ build = function(product, rate, depth, path, opts, totals)
         -- Linked machine: it is already built and running this exact recipe.
         recipe = opts.root_recipe
     else
-        local resource = resource_cache[product]
+        local resource
+        resource, recipe, hint_recipe = choose_source(product, tech, opts.resources)
         if resource then
             return mine_node(product, rate, resource, depth, path, opts, totals)
         end
-        recipe, hint_recipe = choose_recipe(product, tech)
     end
 
     if not recipe then
@@ -504,9 +538,17 @@ function M.pick_drill(resource, tech)
     return choose_drill(resource, tech)
 end
 
+-- First resource that yields `product` (any planet).
 function M.resource_for(product)
     ensure_caches()
-    return resource_cache[product]
+    local list = resource_cache[product]
+    return list and list[1] or nil
+end
+
+-- See choose_source: (resource, nil, nil, imported) or (nil, recipe, hint).
+function M.pick_source(product, tech, allowed)
+    ensure_caches()
+    return choose_source(product, tech, allowed)
 end
 
 function M.is_default_raw(product)

@@ -613,7 +613,9 @@ def render_app(ps: ProductStructure, rate: float) -> tuple[str, str]:
     stats_html = "".join(f'<div class="stat"><b>{v}</b><span>{k}</span></div>' for v, k in stats)
     sent = _as_dict(ps.meta.get("sent"))
     via = f" · sent from {html.escape(str(sent['machine']).replace('-', ' '))}" if sent.get("machine") else ""
-    subtitle = (f"{'Using your research' if ps.use_research else 'Ignoring research'} · "
+    planet = ps.meta.get("planet")
+    on = f"On {html.escape(str(planet).capitalize())} · " if planet else ""
+    subtitle = (f"{on}{'Using your research' if ps.use_research else 'Ignoring research'} · "
                 f"{len(ps.loops())} loop(s){via} · layout by Graphviz, structure by networkx")
     used: set[str] = set()
     side = _side_panel(ps, rate, used)

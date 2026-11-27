@@ -106,11 +106,11 @@ end
 -- Every product, both modes: the BOM explosion must reproduce calculator.solve
 -- exactly wherever the structure has no loops, satisfy its invariants, and
 -- serialize cleanly.
-local function bom_sweep(label, snap)
+local function bom_sweep(label, snap, resources)
     local compared, mismatches, cyclic, cyclic_same, errors = 0, 0, 0, 0, 0
     local function one(name, t, mode)
         local ok, err = pcall(function()
-            local s = bom.build(name, { tech = t, expand_locked = (mode == "expanded") })
+            local s = bom.build(name, { tech = t, expand_locked = (mode == "expanded"), resources = resources })
             local bad = bom_invariants(s)
             if bad then
                 errors = errors + 1
@@ -122,7 +122,7 @@ local function bom_sweep(label, snap)
                 if #json < 10 then error("empty JSON export") end
                 return
             end
-            local sol = calc.solve(name, 1, { tech = t })
+            local sol = calc.solve(name, 1, { tech = t, resources = resources })
             local same = same_map(x.machines, sol.machines) and same_map(x.raws, sol.raws)
                 and same_map(x.byproducts, sol.byproducts) and same_map(locked_rates(x.locked), locked_rates(sol.locked))
             if s.cycles == 0 then
@@ -485,6 +485,47 @@ local function phase_all()
     log({ "", "fhud-test: solve(space-science-pack) average ", prof })
 end
 
+-- ───── phase 5: planets (resources only count where they spawn) ─────
+local function part_of(name, item, res)
+    return bom.build(name, { resources = res }).parts[item]
+end
+
+local function phase_planets()
+    local snap = snap_now()
+    local nauvis, pn = context.planet_resources(surface)
+    check(pn == "nauvis" and nauvis and nauvis["iron-ore"] and nauvis["crude-oil"] and not nauvis["sulfuric-acid-geyser"],
+          "Nauvis resources: ores and crude oil, no sulfuric acid geyser", ser(nauvis))
+    local vulcanus = context.planet_resources(game.planets["vulcanus"].surface) -- no surface yet: nil -> nauvis
+    check(vulcanus == nauvis, "a surface-less lookup plans for Nauvis")
+    local vul = {}
+    for k in pairs(prototypes.space_location["vulcanus"].map_gen_settings.autoplace_settings["entity"].settings) do
+        if prototypes.entity[k] and prototypes.entity[k].type == "resource" then vul[k] = true end
+    end
+    check(vul["sulfuric-acid-geyser"] and vul["tungsten-ore"] and not vul["iron-ore"], "Vulcanus resources include the acid geyser", ser(vul))
+
+    -- the bug: sulfuric acid shown as mined on Nauvis
+    local acid = part_of("sulfuric-acid", "sulfuric-acid", nauvis)
+    check(acid.kind == "manufactured" and acid.op.recipe == "sulfuric-acid", "Nauvis: sulfuric acid is made (chemical plant), not mined", ser(acid.op))
+    local sol = calc.solve("sulfuric-acid", 10, { tech = snap, resources = nauvis })
+    -- everything researched: the cryogenic plant also runs the acid recipe, and is faster
+    check(not sol.raws["sulfuric-acid"] and ((sol.machines["chemical-plant"] or 0) + (sol.machines["cryogenic-plant"] or 0)) > 0,
+          "Nauvis HUD totals: acid made in a chemical/cryogenic plant, not a raw", ser(sol.machines))
+    acid = part_of("sulfuric-acid", "sulfuric-acid", vul)
+    check(acid.kind == "mined" and acid.op.resource == "sulfuric-acid-geyser", "Vulcanus: sulfuric acid is pumped from geysers", ser(acid.op))
+    local ore = part_of("tungsten-ore", "tungsten-ore", nauvis)
+    check(ore.kind == "mined" and ore.note and ore.note:find("imported"), "Nauvis: tungsten ore has no real recipe, so it's mined elsewhere (imported)", ser(ore))
+    ore = part_of("iron-ore", "iron-ore", vul)
+    check(ore.kind ~= "mined" or (ore.note or ""):find("imported"), "Vulcanus: iron ore isn't mined from a Vulcanus resource", ser(ore.op))
+    local ideal = part_of("sulfuric-acid", "sulfuric-acid", nil)
+    check(ideal.kind == "mined", "no planet filter keeps the old behaviour (any resource)")
+    check(bom.serialize(bom.build("plastic-bar", { resources = nauvis, planet = "nauvis" }), 1).planet == "nauvis",
+          "export records the planet")
+
+    bom_sweep("all@nauvis", snap, nauvis)
+    bom_sweep("all@vulcanus", snap, vul)
+    export_bom("nauvis", "chemical-science-pack", { tech = snap, resources = nauvis, planet = "nauvis" }, 1)
+end
+
 script.on_event(defines.events.on_tick, function(event)
     if event.tick == 2 then
         guarded("setup", setup_world)
@@ -496,6 +537,7 @@ script.on_event(defines.events.on_tick, function(event)
     elseif event.tick == 600 then
         guarded("phase_idle_furnace", phase_idle_furnace)
         guarded("phase_all", phase_all)
+        guarded("phase_planets", phase_planets)
         line("DONE")
         flush()
     end

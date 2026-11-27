@@ -79,6 +79,7 @@ structure (space science) builds and solves in about 0.13 ms.
 ```jsonc
 {
   "schema": 1, "top": "electronic-circuit", "use_research": true,
+  "planet": "nauvis",         // whose resources count as mined
   "depth": 3,                 // deepest LLC
   "cycles": 0,                // loop-closing edges found
   "topo": ["electronic-circuit", "iron-plate", ...],   // parents before children
@@ -93,7 +94,7 @@ structure (space science) builds and solves in about 0.13 ms.
       "byproducts": [{ "name": "...", "per_unit": 0.1 }]
     },
     "lock": { "reason": "recipe|machine|fluid-mining", "recipe": "...", "machine": "..." },
-    "note": "raw (default)",  // why a part is raw, when it is
+    "note": "raw (default)",  // why a part is raw, or "not on this planet (imported)"
     "children": [{ "child": "copper-plate", "qty_per": 0.5, "cycle": false }]
   }],
   "ratios":    { "demand": 1,  "requirements": {}, "machines": {}, "part_machines": {},
@@ -113,9 +114,13 @@ Notes for readers of the file:
 - **One recipe per part.** Alternatives such as advanced oil processing vs. cracking
   aren't optimised; that's what a linear program over the same graph would add.
 - **Loops are cut, not solved.** See `external`.
-- **No planet context.** Resources are preferred over recipes, so sulfuric acid shows
-  as *mined* (Vulcanus geysers) even when you'd make it chemically on Nauvis. Recipe
-  and building surface conditions aren't applied yet.
+- **Planet resources, not surface conditions.** A part is only *mined* when its
+  resource spawns on your current planet (read from the planet's map-gen settings;
+  space platforms plan for Nauvis). Otherwise its recipe is used, so sulfuric acid is
+  made in a chemical plant on Nauvis and pumped from geysers on Vulcanus. A resource
+  from another planet is used only when nothing else makes the part, and it is noted
+  as *imported*. Recipe and building surface conditions (e.g. crushers only work in
+  space) aren't applied yet.
 - **Python needs** `networkx` and `graphviz` (in `pyproject.toml`) plus the Graphviz `dot` binary
   (`brew install graphviz`) for the node view.
 - **Normal quality** for machines in the chain. The hovered (root) machine uses its

@@ -9,6 +9,7 @@
 -- The old external-HUD broadcast (state.json) is still emitted so the Python
 -- HUD keeps working too; set BROADCAST_ENABLED to false to stop that writer.
 
+local bom = require("scripts.bom")
 local calculator = require("scripts.calculator")
 local context = require("scripts.context")
 local gui = require("scripts.gui")
@@ -182,6 +183,48 @@ script.on_event({
     local player = game.get_player(event.player_index)
     if player then gui.refresh(player) end
 end)
+
+-- ───── BOM export (feeds offline analysis / a future flow engine) ─────
+
+local BOM_USAGE = "Usage: /fhud-bom <item-or-fluid-name> [rate per second]   e.g. /fhud-bom electronic-circuit 15"
+
+-- Builds and writes the export. Returns (path, message) or (nil, message).
+-- Uses the player's "Use my research" setting (research on when there's no player).
+local function export_bom(name, rate, player)
+    rate = rate or 1
+    if type(name) ~= "string" or not (prototypes.item[name] or prototypes.fluid[name])
+        or type(rate) ~= "number" or rate <= 0 then
+        return nil, BOM_USAGE
+    end
+    local st = player and storage.players and storage.players[player.index]
+    local use_tech = not (st and st.use_tech == false)
+    local force = player and player.force or game.forces.player
+    local s = bom.build(name, { tech = use_tech and tech.get(force) or nil })
+    local path = "factorio-hud/bom-" .. name .. ".json"
+    helpers.write_file(path, helpers.table_to_json(bom.serialize(s, rate)), false, player and player.index or nil)
+    return path, string.format("[Factorio HUD] %s: %d parts, %d levels, %d loop(s), %s research -> script-output/%s",
+        name, #s.order, s.depth + 1, s.cycles, use_tech and "using your" or "ignoring", path)
+end
+
+commands.add_command("fhud-bom",
+    "<item-or-fluid> [rate per second]  Export the bill of materials (part structure, ratios, "
+        .. "where-used, requirements) to script-output/factorio-hud/bom-<name>.json",
+    function(cmd)
+        local player = cmd.player_index and game.get_player(cmd.player_index) or nil
+        local args = {}
+        for w in string.gmatch(cmd.parameter or "", "%S+") do args[#args + 1] = w end
+        local _, msg = export_bom(args[1], tonumber(args[2] or "1"), player)
+        if player then player.print(msg) else game.print(msg) end
+    end)
+
+-- For other mods, the console and a future flow engine:
+--   remote.call("factorio_hud", "export_bom", name, rate?, player_index?) -> path?, message
+remote.add_interface("factorio_hud", {
+    export_bom = function(name, rate, player_index)
+        local player = player_index and game.get_player(player_index) or nil
+        return export_bom(name, rate, player)
+    end,
+})
 
 -- ───── periodic refresh ─────
 -- Catches recipe / module / beacon changes on the hovered machine. Cheap: the

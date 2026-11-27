@@ -8,6 +8,7 @@
 local calc = require("__factorio-hud-bridge__.scripts.calculator")
 local tech = require("__factorio-hud-bridge__.scripts.tech")
 local context = require("__factorio-hud-bridge__.scripts.context")
+local bom = require("__factorio-hud-bridge__.scripts.bom")
 
 local out = {}
 local function line(s) out[#out + 1] = s end
@@ -62,6 +63,177 @@ local function sweep(label, snap)
     line(string.format("INFO sweep[%s]: %d products solved, %d with locked inputs, %d errors", label, n, locked_items, errors))
     check(errors == 0, "sweep[" .. label .. "] solves every product without errors")
     return locked_items
+end
+
+-- ───── bill of materials helpers ─────
+
+local function same_map(a, b, tol)
+    tol = tol or 1e-9
+    for k, v in pairs(a) do
+        if math.abs(v - (b[k] or 0)) > tol * math.max(1, math.abs(v)) then return false, k end
+    end
+    for k, v in pairs(b) do
+        if math.abs(v - (a[k] or 0)) > tol * math.max(1, math.abs(v)) then return false, k end
+    end
+    return true
+end
+
+local function locked_rates(l)
+    local m = {}
+    for k, v in pairs(l) do m[k] = v.rate end
+    return m
+end
+
+-- Structural invariants every product structure must satisfy.
+local function bom_invariants(s)
+    local pos = {}
+    for i, n in ipairs(s.topo) do pos[n] = i end
+    if #s.topo ~= #s.order then return "topo has " .. #s.topo .. " of " .. #s.order .. " parts" end
+    if s.parts[s.top].llc ~= 0 then return "top llc ~= 0" end
+    for _, n in ipairs(s.order) do
+        local p = s.parts[n]
+        for _, e in ipairs(p.children) do
+            if not (e.qty_per > 0 and e.qty_per < math.huge) then return "bad qty_per on " .. n .. "->" .. e.child end
+            if not e.cycle then
+                if s.parts[e.child].llc <= p.llc then return "llc not increasing on " .. n .. "->" .. e.child end
+                if pos[e.child] <= pos[n] then return "topo order broken on " .. n .. "->" .. e.child end
+            end
+        end
+    end
+    return nil
+end
+
+-- Every product, both modes: the BOM explosion must reproduce calculator.solve
+-- exactly wherever the structure has no loops, satisfy its invariants, and
+-- serialize cleanly.
+local function bom_sweep(label, snap)
+    local compared, mismatches, cyclic, cyclic_same, errors = 0, 0, 0, 0, 0
+    local function one(name, t, mode)
+        local ok, err = pcall(function()
+            local s = bom.build(name, { tech = t })
+            local bad = bom_invariants(s)
+            if bad then
+                errors = errors + 1
+                line("FAIL bom invariants [" .. label .. "/" .. mode .. "] " .. name .. ": " .. bad)
+            end
+            local x = bom.explode(s, 1)
+            local sol = calc.solve(name, 1, { tech = t })
+            local same = same_map(x.machines, sol.machines) and same_map(x.raws, sol.raws)
+                and same_map(x.byproducts, sol.byproducts) and same_map(locked_rates(x.locked), locked_rates(sol.locked))
+            if s.cycles == 0 then
+                compared = compared + 1
+                if not same then
+                    mismatches = mismatches + 1
+                    if mismatches <= 5 then
+                        line("FAIL bom vs solver [" .. label .. "/" .. mode .. "] " .. name .. ": bom=" .. ser({ x.machines, x.raws })
+                            .. " solver=" .. ser({ sol.machines, sol.raws }))
+                    end
+                end
+            else
+                cyclic = cyclic + 1
+                if same then cyclic_same = cyclic_same + 1 end
+            end
+            bom.indented(s, 300)
+            bom.where_used(s, name)
+            bom.perfect_ratio(s)
+            bom.output_from_inputs(s, { ["iron-ore"] = 15 })
+            -- Factorio refuses calls whose result is discarded, so check the JSON is non-empty.
+            local json = helpers.table_to_json(bom.serialize(s, 1))
+            if #json < 10 then error("empty JSON export") end
+        end)
+        if not ok then
+            errors = errors + 1
+            line("ERROR bom [" .. label .. "/" .. mode .. "] " .. name .. ": " .. tostring(err))
+        end
+    end
+    for _, kind in ipairs({ "item", "fluid" }) do
+        for name in pairs(prototypes[kind]) do
+            if calc.has_recipe_or_resource(name) then
+                one(name, snap, "research")
+                one(name, nil, "ideal")
+            end
+        end
+    end
+    line(string.format("INFO bom sweep[%s]: %d acyclic structures compared, %d mismatches; %d with loops (%d still match); %d errors",
+        label, compared, mismatches, cyclic, cyclic_same, errors))
+    check(mismatches == 0 and errors == 0, "bom sweep[" .. label .. "]: explosion == solver, invariants hold, no errors")
+end
+
+local function export_bom(label, name, opts, demand, extra)
+    local s = bom.build(name, opts)
+    local t = bom.serialize(s, demand)
+    t.label = label
+    for k, v in pairs(extra or {}) do t[k] = v end
+    helpers.write_file("fhud-test-bom/" .. label .. "__" .. name .. ".json", helpers.table_to_json(t), false)
+    return s
+end
+
+local function phase_bom_mid()
+    local snap = snap_now()
+
+    -- Shared sub-assembly: iron plates go into the inserter directly, via gears and via circuits.
+    local s = bom.build("inserter", {})
+    local parents = {}
+    for _, u in ipairs(bom.where_used(s, "iron-plate")) do parents[u.parent] = true end
+    check(parents["inserter"] and parents["iron-gear-wheel"] and parents["electronic-circuit"],
+        "where-used: iron plate feeds the inserter, gears and circuits", ser(bom.where_used(s, "iron-plate")))
+    local copies = 0
+    for _, n in ipairs(s.order) do if n == "iron-plate" then copies = copies + 1 end end
+    check(copies == 1, "a shared part is one node (DAG), not copies (tree)")
+    check(s.parts["inserter"].llc == 0 and s.parts["iron-plate"].llc == 2 and s.parts["iron-ore"].llc == 3
+        and s.parts["copper-ore"].llc == 4, "low-level codes: inserter 0, iron plate 2, iron ore 3, copper ore 4",
+        ser({ s.parts["iron-plate"].llc, s.parts["iron-ore"].llc, s.parts["copper-ore"].llc }))
+    local rows = bom.indented(s)
+    local repeated = false
+    for _, r in ipairs(rows) do if r.name == "iron-plate" and r["repeat"] and r.shared then repeated = true end end
+    check(rows[1].name == "inserter" and rows[1].depth == 0 and repeated,
+        "indented BOM: top first, shared iron plate expanded once then marked repeat")
+    export_bom("ideal", "inserter", {}, 2)
+
+    -- Perfect ratio at automation-2: circuits/cables in AM2, plates in stone furnaces.
+    local ec = bom.build("electronic-circuit", { tech = snap })
+    local pr = bom.perfect_ratio(ec)
+    check(pr and pr.demand == 15 and pr.machines["electronic-circuit"] == 10 and pr.machines["copper-cable"] == 15
+        and pr.machines["iron-plate"] == 48 and pr.machines["copper-plate"] == 72,
+        "perfect ratio: 15 circuits/s = 10 circuit : 15 cable AM2, 48 + 72 stone furnaces", ser(pr))
+    local cable_only = bom.build("electronic-circuit", { tech = snap })
+    local x1 = bom.explode(cable_only, 1)
+    check(near(x1.part_machines["copper-cable"] / x1.part_machines["electronic-circuit"], 1.5),
+        "classic 3:2 cable:circuit assembler ratio")
+    local out = bom.output_from_inputs(ec, { ["iron-ore"] = 15, ["copper-ore"] = 15 })
+    check(near(out.rate, 10) and out.bottleneck == "copper-ore" and near(out.per_input["iron-ore"], 15),
+        "bill of inputs: a belt each of iron + copper ore makes 10 circuits/s, copper ore is the bottleneck", ser(out))
+    local sample = { supplies = { ["iron-ore"] = 15, ["copper-ore"] = 15 } }
+    sample.result = out
+    export_bom("mid", "electronic-circuit", { tech = snap }, 15, { sample_inputs = sample })
+
+    local n, d = bom.to_fraction(math.pi, 1000)
+    check(n == 355 and d == 113, "to_fraction(pi, 1000) = 355/113", ser({ n, d }))
+    n, d = bom.to_fraction(2 / 3, 1000)
+    check(n == 2 and d == 3, "to_fraction(2/3) = 2/3")
+
+    -- A real loop: a centrifuge running kovarex consumes the U-235 it makes.
+    local kv = prototypes.recipe["kovarex-enrichment-process"]
+    local ks = bom.build("uranium-235", { root_recipe = kv, root_machine_name = "centrifuge",
+                                          root_machine_speed = 1, root_productivity = 0 })
+    local kx = bom.explode(ks, 1)
+    check(ks.cycles == 1 and near(kx.external["uranium-235"], 40 / 41) and bom_invariants(ks) == nil,
+        "kovarex loop detected: 40/41 U-235 per unit is external (loop) supply", ser({ ks.cycles, kx.external }))
+    export_bom("ideal", "uranium-235", { root_recipe = kv, root_machine_name = "centrifuge",
+                                         root_machine_speed = 1, root_productivity = 0 }, 1)
+    export_bom("ideal", "lubricant", {}, 10)
+    export_bom("mid", "inserter", { tech = snap }, 1)
+
+    -- The real /fhud-bom code path, through the mod's remote interface.
+    local path, msg = remote.call("factorio_hud", "export_bom", "electronic-circuit", 15)
+    check(path == "factorio-hud/bom-electronic-circuit.json", "export_bom via remote interface writes the file", msg)
+    local bad_path, bad_msg = remote.call("factorio_hud", "export_bom", "not-a-real-item", 1)
+    check(bad_path == nil and type(bad_msg) == "string" and bad_msg:find("Usage", 1, true) ~= nil,
+        "export_bom rejects unknown items with the usage text", bad_msg)
+    local neg_path = remote.call("factorio_hud", "export_bom", "iron-plate", -5)
+    check(neg_path == nil, "export_bom rejects a non-positive rate")
+
+    bom_sweep("mid", snap)
 end
 
 local function setup_world()
@@ -136,6 +308,8 @@ local function phase_fresh()
         "belt presets: 15 / 30 / 45 / 60 items/s", ser(rates))
 
     sweep("fresh", snap)
+    export_bom("fresh", "electronic-circuit", { tech = snap }, 1)
+    export_bom("fresh", "iron-gear-wheel", { tech = snap }, 1)
 end
 
 -- ───── phase 2: automation-2 researched ─────
@@ -267,6 +441,11 @@ local function phase_all()
     local locked = sweep("all", snap)
     line("INFO products still showing locked inputs with everything researched: " .. locked)
 
+    for _, item in ipairs({ "space-science-pack", "rocket-part", "processing-unit", "electromagnetic-science-pack" }) do
+        export_bom("all", item, { tech = snap }, 1)
+    end
+    bom_sweep("all", snap)
+
     -- Rough cost of a deep solve (logged to factorio-current.log).
     local prof = helpers.create_profiler()
     for _ = 1, 20 do calc.solve("space-science-pack", 1, { tech = snap }) end
@@ -280,6 +459,7 @@ script.on_event(defines.events.on_tick, function(event)
         guarded("setup", setup_world)
         guarded("phase_fresh", phase_fresh)
         guarded("phase_mid", phase_mid)
+        guarded("phase_bom_mid", phase_bom_mid)
         guarded("phase_entities", phase_entities)
         flush()
     elseif event.tick == 600 then

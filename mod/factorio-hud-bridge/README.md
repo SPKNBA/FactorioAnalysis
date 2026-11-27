@@ -45,6 +45,20 @@ The hovered machine itself always uses its real numbers: its actual recipe, spee
 research productivity, capped at the recipe's maximum. For drills it also uses
 mining productivity and, for pumpjacks, the well's yield.
 
+## Bill of materials export
+
+```
+/fhud-bom electronic-circuit 15
+```
+
+Builds the item's product structure (multi-level bill of materials: one node per
+part, parent→child quantities, low-level codes, where-used, loops flagged) using
+your research setting. It writes it, with the requirements at the given rate, the
+ratios per 1/s and the perfect whole-machine ratio, to
+`script-output/factorio-hud/bom-<item>.json`. Read it with
+`python -m factorio_hud.bom electronic-circuit --inputs iron-ore=15,copper-ore=15`
+(run from the repo with `PYTHONPATH=src`). See [docs/product-structure.md](../../docs/product-structure.md).
+
 ## Install
 
 ```bash
@@ -63,8 +77,12 @@ so edits take effect the next time a save is loaded.
 Runs the game headless (`--benchmark`) with Space Age and a test mod
 (`tests/fhud-test`). The test mod builds machines on a fresh map and checks the
 solver, the research snapshot and the live-entity readings against numbers
-measured in the engine. It uses its own config and data folder (`.test-run/`), so
-it doesn't touch your saves and can run while the game is open.
+measured in the engine. It also checks the bill of materials: its invariants, and
+that its explosion equals the solver for every product. After the game run, the
+runner tests the Python BOM model without the game (`scripts/smoke_bom.py`) and
+recomputes every BOM export in Python (`scripts/check_bom.py`). It uses its own
+config and data folder (`.test-run/`), so it doesn't touch your saves and can run
+while the game is open.
 
 ## External HUD
 

@@ -16,10 +16,15 @@ Click the circuit button in the top-left mod button bar to open the panel. Hover
   unlocks them, how many prerequisites are still missing, and progress if it's
   being researched. Click the technology to open it in the tech tree.
 
+The magnifier button in the panel's title bar cycles the size **Normal → Large →
+Compact**, changing the width, the results area and the text size. Each size has a
+standard height that only grows (then scrolls) when the chain needs more room. Your
+choice is remembered. The ⋮ button is reserved for future options.
+
 When nothing is hovered, pick any item and a target rate in the **Make … at …** strip,
-or click a belt preset underneath: **Belt** sets a full belt (yellow 15/s, red 30/s,
-blue 45/s, turbo 60/s) and **½** sets one lane (half that). The active preset is
-highlighted. With "Use my research" on, belts you haven't unlocked are greyed out.
+or choose a belt speed from the **Belt speed…** dropdown: a full belt (yellow 15/s,
+red 30/s, blue 45/s, turbo 60/s) or one lane (half that). With "Use my research" on,
+only belts you've unlocked are listed.
 
 ## Use my research (on by default)
 

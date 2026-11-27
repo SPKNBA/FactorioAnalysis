@@ -19,9 +19,26 @@ local M = {}
 
 -- Bump whenever the panel's element tree changes: panels built by an older
 -- version are destroyed and rebuilt on the next refresh.
-local LAYOUT = 4
+local LAYOUT = 6
 
 local DEFAULT_PRODUCT = "automation-science-pack"   -- red science
+
+-- Panel sizes, cycled with the title-bar size button.
+local SIZES = {
+    { name = "compact", label = "Compact", min_w = 380, max_w = 480, min_h = 220, scroll_h = 320, font = "default-small", bold = "default-small-bold" },
+    { name = "normal",  label = "Normal",  min_w = 540, max_w = 700, min_h = 340, scroll_h = 600, font = "default",       bold = "default-bold" },
+    { name = "large",   label = "Large",   min_w = 720, max_w = 960, min_h = 460, scroll_h = 820, font = "default-large", bold = "default-large-bold" },
+}
+
+local function size_index(name)
+    for i, s in ipairs(SIZES) do
+        if s.name == name then return i end
+    end
+    return 2
+end
+
+-- Font for result-table labels; set from the player's size before each render.
+local label_font = "default"
 
 local GREY = "[color=150,150,150]"
 local END = "[/color]"
@@ -48,10 +65,12 @@ local function pstate(player)
             linked_unit = nil,
             last_key = nil,
             default_v2 = true,
+            size = "normal",
         }
         storage.players[player.index] = s
     end
     if s.use_tech == nil then s.use_tech = true end   -- saves from before 0.4.0
+    if s.size == nil then s.size = "normal" end
     -- One-time move off the old default (electronic circuits) for existing saves;
     -- an item the player picked themselves is left alone.
     if not s.default_v2 then
@@ -212,8 +231,9 @@ local function build_panel(player)
         tags = { layout = LAYOUT },
     }
     panel.location = st.location or { x = 16, y = 96 }
-    panel.style.minimal_width = 440
-    panel.style.maximal_width = 580
+    local sz = SIZES[size_index(st.size)]
+    panel.style.minimal_width = sz.min_w
+    panel.style.maximal_width = sz.max_w
 
     -- Title bar
     local tb = panel.add{ type = "flow", name = "titlebar", direction = "horizontal" }
@@ -224,6 +244,21 @@ local function build_panel(player)
     spacer.style.height = 24
     spacer.style.right_margin = 4
     spacer.drag_target = panel
+    local next_sz = SIZES[size_index(st.size) % #SIZES + 1]
+    tb.add{
+        type = "sprite-button",
+        name = "fhud_size",
+        sprite = "utility/search",
+        tooltip = "Panel size: " .. sz.label .. "\nClick to switch to " .. next_sz.label,
+        style = "frame_action_button",
+    }
+    tb.add{
+        type = "sprite-button",
+        name = "fhud_more",
+        sprite = "utility/expand_dots",
+        tooltip = "More options (coming soon)",
+        style = "frame_action_button",
+    }
     tb.add{
         type = "sprite-button",
         name = "fhud_follow",
@@ -240,7 +275,9 @@ local function build_panel(player)
     }
 
     -- Status line: LINKED -> product, or MANUAL
-    panel.add{ type = "label", name = "fhud_status", caption = "" }
+    local status = panel.add{ type = "label", name = "fhud_status", caption = "" }
+    status.style.font = sz.font
+    status.style.single_line = false
 
     -- Research toggle + summary
     local opts = panel.add{ type = "flow", name = "fhud_options", direction = "horizontal" }
@@ -289,30 +326,15 @@ local function build_panel(player)
     }
     unit.style.width = 70
 
-    -- Belt presets: one full-belt and one half-belt (single lane) button per belt.
-    local bf = panel.add{ type = "flow", name = "fhud_belts", direction = "horizontal" }
-    bf.style.vertical_align = "center"
-    bf.style.horizontal_spacing = 2
-    local function belt_buttons(label, label_tip, kind, factor)
-        local l = bf.add{ type = "label", caption = label, tooltip = label_tip }
-        l.style.left_margin = 6
-        l.style.right_margin = 2
-        for _, b in ipairs(belts()) do
-            local r = b.rate * factor
-            bf.add{
-                type = "sprite-button",
-                name = "fhud_belt_" .. kind .. "_" .. b.name,
-                sprite = "entity/" .. b.name,
-                number = r,
-                style = "slot_button",
-                tooltip = { "", prototypes.entity[b.name].localised_name,
-                            string.format(" (%s): %g/s (%g/min)", kind == "full" and "full belt" or "one lane", r, r * 60) },
-                tags = { fhud_rate = r },
-            }
-        end
-    end
-    belt_buttons("Belt", "Set the target rate to a full belt", "full", 1)
-    belt_buttons("½", "Set the target rate to half a belt (one lane)", "half", 0.5)
+    -- Belt presets (full belt / one lane); items are filled in on refresh.
+    local belt_dd = manual.add{
+        type = "drop-down",
+        name = "fhud_belt",
+        items = { "Belt speed…" },
+        selected_index = 1,
+        tooltip = "Set the target rate to a full belt or one lane (half a belt)",
+    }
+    belt_dd.style.width = 200
 
     -- Results
     local sp = panel.add{
@@ -321,25 +343,28 @@ local function build_panel(player)
         vertical_scroll_policy = "auto",
         horizontal_scroll_policy = "never",
     }
-    sp.style.maximal_height = 480
+    -- Standard height so the panel doesn't jump around; grows (up to the max) only
+    -- when the chain needs more room, then scrolls.
+    sp.style.minimal_height = sz.min_h
+    sp.style.maximal_height = sz.scroll_h
     sp.style.horizontally_stretchable = true
 
-    sp.add{ type = "label", name = "fhud_machines_header", caption = "[font=default-bold]Machines needed[/font]" }
+    sp.add{ type = "label", name = "fhud_machines_header", caption = "[font=" .. sz.bold .. "]Machines needed[/font]" }
     add_table(sp, "fhud_machines", 3, { "left", "right", "right" })
 
     sp.add{ type = "line", name = "fhud_raws_line", direction = "horizontal" }
-    sp.add{ type = "label", name = "fhud_raws_header", caption = "[font=default-bold]Raw inputs[/font]" }
+    sp.add{ type = "label", name = "fhud_raws_header", caption = "[font=" .. sz.bold .. "]Raw inputs[/font]" }
     add_table(sp, "fhud_raws", 2, { "left", "right" })
 
     sp.add{ type = "line", name = "fhud_byproducts_line", direction = "horizontal" }
-    sp.add{ type = "label", name = "fhud_byproducts_header", caption = "[font=default-bold]Byproducts[/font]" }
+    sp.add{ type = "label", name = "fhud_byproducts_header", caption = "[font=" .. sz.bold .. "]Byproducts[/font]" }
     add_table(sp, "fhud_byproducts", 2, { "left", "right" })
 
     sp.add{ type = "line", name = "fhud_locked_line", direction = "horizontal" }
     sp.add{
         type = "label",
         name = "fhud_locked_header",
-        caption = "[font=default-bold][color=255,150,60]Needs research[/color][/font]",
+        caption = "[font=" .. sz.bold .. "][color=255,150,60]Needs research[/color][/font]",
         tooltip = "Inputs your force can't make yet at this rate. Click a technology to open it in the technology tree.",
     }
     add_table(sp, "fhud_locked", 3, { "left", "right", "left" })
@@ -366,7 +391,9 @@ local function clear_results(scroll)
 end
 
 local function add_label(tbl, caption, tooltip)
-    tbl.add{ type = "label", caption = caption, tooltip = tooltip }
+    local l = tbl.add{ type = "label", caption = caption, tooltip = tooltip }
+    if label_font ~= "default" then l.style.font = label_font end
+    return l
 end
 
 local function render_machines(tbl, sol)
@@ -445,13 +472,14 @@ local function render_locked(tbl, sol, force)
             if unlock.missing > 0 then
                 extra = extra .. string.format("  %s+%d prereq%s%s", GREY, unlock.missing, unlock.missing == 1 and "" or "s", END)
             end
-            tbl.add{
+            local tl = tbl.add{
                 type = "label",
                 name = "fhud_tech_" .. i,
                 caption = { "", "[technology=" .. unlock.name .. "] ", tp.localised_name, extra },
                 tooltip = { "", why, "\n[font=default-semibold]Click to open in the technology tree.[/font]" },
                 tags = { fhud_tech = unlock.name },
             }
+            if label_font ~= "default" then tl.style.font = label_font end
         else
             add_label(tbl, GREY .. "not unlockable by research" .. END, why)
         end
@@ -522,6 +550,7 @@ local function refresh(player, force_redraw)
     st.last_key = key
 
     local scroll = panel.fhud_scroll
+    label_font = SIZES[size_index(st.size)].font
     local status = panel.fhud_status
     local manual_frame = panel.fhud_manual
 
@@ -533,18 +562,25 @@ local function refresh(player, force_redraw)
         panel.fhud_options.fhud_tech_summary.caption = GREY .. "showing every recipe and building" .. END
     end
 
-    local belt_flow = panel.fhud_belts
-    belt_flow.visible = (info == nil)
     if not info then
+        -- Belt presets: unlocked belts only when respecting research.
         local cur = st.manual.rate or 0
         if st.manual.unit == "min" then cur = cur / 60 end
-        for _, c in ipairs(belt_flow.children) do
-            if c.type == "sprite-button" then
-                local belt = c.name:match("^fhud_belt_%a+_(.+)$")
-                c.enabled = (not use_tech) or belt_unlocked(belt, snap)
-                c.toggled = math.abs((c.tags.fhud_rate or -1) - cur) < 1e-6
+        local items, rates, sel = { "Belt speed…" }, { 0 }, 1
+        for _, b in ipairs(belts()) do
+            if (not use_tech) or belt_unlocked(b.name, snap) then
+                for _, f in ipairs({ { 1, "full belt" }, { 0.5, "½ lane" } }) do
+                    local r = b.rate * f[1]
+                    items[#items + 1] = string.format("[entity=%s] %g/s  %s%s%s", b.name, r, GREY, f[2], END)
+                    rates[#rates + 1] = r
+                    if sel == 1 and math.abs(r - cur) < 1e-6 then sel = #items end
+                end
             end
         end
+        local dd = manual_frame.fhud_belt
+        dd.items = items
+        dd.selected_index = sel
+        dd.tags = { rates = rates }
     end
 
     local product, rate
@@ -628,22 +664,16 @@ function M.on_click(event)
     elseif n == "fhud_close" then
         pstate(player).shown = false
         destroy_panel(player)
+    elseif n == "fhud_size" then
+        local st = pstate(player)
+        st.size = SIZES[size_index(st.size) % #SIZES + 1].name
+        destroy_panel(player)
+        refresh(player, true)
     elseif n == "fhud_follow" then
         local st = pstate(player)
         st.follow = not st.follow
         elt.sprite = st.follow and "utility/play" or "utility/stop"
         refresh(player, true)
-    elseif n:sub(1, 10) == "fhud_belt_" then
-        local r = elt.tags.fhud_rate
-        if type(r) == "number" then
-            local st = pstate(player)
-            st.manual.rate = (st.manual.unit == "min") and r * 60 or r
-            local panel = player.gui.screen.fhud_panel
-            if panel and panel.valid and panel.fhud_manual then
-                panel.fhud_manual.fhud_rate.text = fmt_input(st.manual.rate)
-            end
-            refresh(player)
-        end
     elseif n:sub(1, 10) == "fhud_tech_" then
         local name = elt.tags.fhud_tech
         if type(name) == "string" and prototypes.technology[name] then
@@ -694,7 +724,17 @@ function M.on_dropdown(event)
     if not player then return end
     local elt = event.element
     if not (elt and elt.valid) then return end
-    if elt.name == "fhud_unit" then
+    if elt.name == "fhud_belt" then
+        local rates = elt.tags.rates
+        local r = type(rates) == "table" and rates[elt.selected_index] or nil
+        if type(r) == "number" and r > 0 then
+            local st = pstate(player)
+            st.manual.rate = (st.manual.unit == "min") and r * 60 or r
+            local panel = player.gui.screen.fhud_panel
+            if panel and panel.valid then panel.fhud_manual.fhud_rate.text = fmt_input(st.manual.rate) end
+            refresh(player)
+        end
+    elseif elt.name == "fhud_unit" then
         pstate(player).manual.unit = (elt.selected_index == 2) and "min" or "sec"
         refresh(player)
     end

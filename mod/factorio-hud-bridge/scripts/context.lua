@@ -42,6 +42,37 @@ function M.recipe_of(entity)
     return nil, nil, false
 end
 
+-- Resources that spawn on the surface's planet, as a set for calculator opts.resources.
+-- Measured in-engine (2.1.25): planet.prototype.map_gen_settings.autoplace_settings.entity
+-- lists them, e.g. nauvis = iron/copper ore, coal, stone, crude oil, uranium ore;
+-- vulcanus = calcite, coal, sulfuric-acid-geyser, tungsten ore.
+-- Surfaces without a planet (space platforms) plan for Nauvis.
+-- Returns (set or nil = no filtering, planet name). Cached per planet: it only depends
+-- on prototypes, so a module-local cache is desync-safe.
+local planet_cache = {}
+
+function M.planet_resources(surface)
+    local planet = surface and surface.valid and surface.planet or nil
+    local name = planet and planet.name or "nauvis"
+    local hit = planet_cache[name]
+    if hit ~= nil then return hit or nil, name end
+
+    local proto = planet and planet.prototype or prototypes.space_location[name]
+    local mgs = proto and proto.map_gen_settings
+    local es = mgs and mgs.autoplace_settings and mgs.autoplace_settings["entity"]
+    local set, n = {}, 0
+    for res in pairs(es and es.settings or {}) do
+        local p = prototypes.entity[res]
+        if p and p.type == "resource" then
+            set[res] = true
+            n = n + 1
+        end
+    end
+    if n == 0 then set = nil end              -- unknown planet / modded map gen: don't filter
+    planet_cache[name] = set or false
+    return set, name
+end
+
 function M.drill_speed(entity)
     return (entity.prototype.mining_speed or 0) * (1 + (entity.speed_bonus or 0))
 end

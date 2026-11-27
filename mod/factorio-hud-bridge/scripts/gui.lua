@@ -651,7 +651,8 @@ local function refresh(player, force_redraw)
     else
         key = table.concat({ "M", st.manual.product or "", num_key(st.manual.rate), st.manual.unit or "sec" }, "|")
     end
-    key = key .. "|T" .. (use_tech and "1" or "0") .. "|V" .. snap.version .. "|F" .. force.index
+    local resources, planet = context.planet_resources(player.surface)
+    key = key .. "|T" .. (use_tech and "1" or "0") .. "|V" .. snap.version .. "|F" .. force.index .. "|P" .. planet
         .. "|W" .. st.view .. ":" .. st.collapse_rev
     if use_tech then
         local cur = force.current_research
@@ -697,7 +698,7 @@ local function refresh(player, force_redraw)
     end
 
     local product, rate
-    local solve_opts = { tech = use_tech and snap or nil }
+    local solve_opts = { tech = use_tech and snap or nil, resources = resources, planet = planet }
 
     if info then
         st.linked_unit = entity.unit_number

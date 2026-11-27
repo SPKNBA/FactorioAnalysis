@@ -47,6 +47,7 @@ Factorio-specific extensions:
 | `/fhud-bom <item> [rate]` | Exports it to `script-output/factorio-hud/bom-<item>.json` |
 | `src/factorio_hud/bom.py` | **Reference model** for offline analysis, built on **networkx**. The structure is an `nx.DiGraph`. Processing order, LLCs (topological generations), where-used (predecessors), multi-level implosion and explosion (ancestors and descendants), pegging (all simple paths), loops (simple cycles) and the DAG checks all come from networkx. `flow_graph(rate)` gives the material-flow network (child → parent with rates) for a flow engine |
 | `src/factorio_hud/flowgraph.py` | **Node view.** Draws the flow network as a left-to-right pipeline with **Graphviz `dot`** (layered layout, crossing minimisation, spline edges). It writes a self-contained HTML page: `python -m factorio_hud.flowgraph <item> --open` |
+| `DESIGN.md` | **Web look.** The design system the node view and live page follow: Linear's dark style from [awesome-design-md](https://github.com/VoltAgent/awesome-design-md) (MIT). Change the page by editing to these tokens |
 | `src/factorio_hud/liveview.py` | **Live web view.** A localhost server that watches `live.json` (written by *Send to web* / Ctrl+Shift+W in the HUD) and pushes each new graph to the open page over Server-Sent Events |
 | `scripts/check_bom.py` | Recomputes every exported number in Python and compares |
 | `scripts/smoke_bom.py` | Game-free tests of the model's edge cases |
@@ -78,6 +79,7 @@ structure (space science) builds and solves in about 0.13 ms.
 ```jsonc
 {
   "schema": 1, "top": "electronic-circuit", "use_research": true,
+  "planet": "nauvis",         // whose resources count as mined
   "depth": 3,                 // deepest LLC
   "cycles": 0,                // loop-closing edges found
   "topo": ["electronic-circuit", "iron-plate", ...],   // parents before children
@@ -92,7 +94,7 @@ structure (space science) builds and solves in about 0.13 ms.
       "byproducts": [{ "name": "...", "per_unit": 0.1 }]
     },
     "lock": { "reason": "recipe|machine|fluid-mining", "recipe": "...", "machine": "..." },
-    "note": "raw (default)",  // why a part is raw, when it is
+    "note": "raw (default)",  // why a part is raw, or "not on this planet (imported)"
     "children": [{ "child": "copper-plate", "qty_per": 0.5, "cycle": false }]
   }],
   "ratios":    { "demand": 1,  "requirements": {}, "machines": {}, "part_machines": {},
@@ -112,9 +114,13 @@ Notes for readers of the file:
 - **One recipe per part.** Alternatives such as advanced oil processing vs. cracking
   aren't optimised; that's what a linear program over the same graph would add.
 - **Loops are cut, not solved.** See `external`.
-- **No planet context.** Resources are preferred over recipes, so sulfuric acid shows
-  as *mined* (Vulcanus geysers) even when you'd make it chemically on Nauvis. Recipe
-  and building surface conditions aren't applied yet.
+- **Planet resources, not surface conditions.** A part is only *mined* when its
+  resource spawns on your current planet (read from the planet's map-gen settings;
+  space platforms plan for Nauvis). Otherwise its recipe is used, so sulfuric acid is
+  made in a chemical plant on Nauvis and pumped from geysers on Vulcanus. A resource
+  from another planet is used only when nothing else makes the part, and it is noted
+  as *imported*. Recipe and building surface conditions (e.g. crushers only work in
+  space) aren't applied yet.
 - **Python needs** `networkx` and `graphviz` (in `pyproject.toml`) plus the Graphviz `dot` binary
   (`brew install graphviz`) for the node view.
 - **Normal quality** for machines in the chain. The hovered (root) machine uses its

@@ -63,6 +63,9 @@ with tempfile.TemporaryDirectory() as tmp:
     check("Waiting for the HUD" in page and 'id="live"' in page and "EventSource" in page,
           "before anything is sent: waiting page with the live badge and SSE client")
     check("127.0.0.1" == server.server_address[0], "server only listens on localhost")
+    style = json.loads(get(base + "/app"))["style"]
+    check(f"const style = '{style}'" in page and "location.reload()" in page,
+          "page knows the server's design version and reloads when it changes", style)
 
     # SSE listener: collect 'update' events in the background
     events: list[str] = []

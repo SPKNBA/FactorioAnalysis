@@ -149,8 +149,10 @@ pos = flowgraph.layout_positions(diamond, 2)
 check(pos["E"][0] < pos["D"][0] < pos["A"][0] < pos["T"][0], "dot layout runs left to right: source E ... top T", pos)
 check('class="edge loop"' in flowgraph.render_svg(loop, 1), "loop edges are drawn dashed")
 page = flowgraph.render_html(ec, 15)
-check(page.startswith("<!doctype html>") and "prefers-color-scheme: dark" in page and "15.0/s" in page and "<svg" in page,
-      "HTML page is self-contained with light/dark themes")
+check(page.startswith("<!doctype html>") and "color-scheme: dark" in page and "--primary:#5e6ad2" in page
+      and "15.0/s" in page and "<svg" in page and 'class="layer-glow" filter="url(#blur)"' in page
+      and page.count('class="glow"') == page.count('<g class="edge'),
+      "HTML page is self-contained, uses the DESIGN.md tokens, and every wire has a glow")
 
 print("ALL BOM SMOKE CHECKS PASSED" if failures == 0 else f"{failures} FAILURES")
 sys.exit(1 if failures else 0)

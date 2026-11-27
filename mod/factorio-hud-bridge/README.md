@@ -53,6 +53,14 @@ The hovered machine itself always uses its real numbers: its actual recipe, spee
 research productivity, capped at the recipe's maximum. For drills it also uses
 mining productivity and, for pumpjacks, the well's yield.
 
+## Your planet
+
+Something only counts as **mined** if its resource spawns on the planet you're
+standing on. On Nauvis, sulfuric acid is made in a chemical plant; on Vulcanus it's
+pumped from geysers. If a part's resource is on another planet and nothing else
+makes it (tungsten ore on Nauvis), it's shown as mined and noted as imported.
+On a space platform the chain is planned for Nauvis.
+
 ## Live web view
 
 Run this once, from the repo:

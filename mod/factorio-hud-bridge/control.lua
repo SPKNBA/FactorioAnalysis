@@ -1,30 +1,31 @@
--- Factorio HUD — in-game production-chain panel.
+-- Factorio HUD: in-game production-chain panel.
 --
 -- UI lives in the game: a toggle button in the mod-gui button flow (top-left,
 -- next to other mod buttons) opens a draggable panel. The panel follows the
 -- crafter/drill under your cursor and shows the full chain + machines needed
--- to feed it at the entity's actual throughput.
+-- to feed it at the entity's actual throughput, limited to what your force has
+-- researched (toggleable).
 --
 -- The old external-HUD broadcast (state.json) is still emitted so the Python
 -- HUD keeps working too; set BROADCAST_ENABLED to false to stop that writer.
 
 local calculator = require("scripts.calculator")
+local context = require("scripts.context")
 local gui = require("scripts.gui")
+local tech = require("scripts.tech")
 
 local BROADCAST_ENABLED = true
 local BROADCAST_FILE = "factorio-hud/state.json"
-local REFRESH_INTERVAL = 15    -- 4 Hz. Cheap; just reads selected/opened.
+local REFRESH_INTERVAL = 15       -- 4 Hz; the GUI only redraws when its inputs change
+local TECH_RECHECK_INTERVAL = 3600 -- re-read research once a minute (script-driven unlocks)
 
 -- ───── broadcast (legacy external HUD) ─────
-
-local CRAFTING_TYPES = { ["assembling-machine"] = true, ["furnace"] = true, ["rocket-silo"] = true }
-local MINING_TYPES = { ["mining-drill"] = true }
 
 local function safe_number(x) if type(x) == "number" then return x end return 0 end
 
 local function module_list(entity)
     local list = {}
-    local inv = entity.get_module_inventory and entity.get_module_inventory()
+    local inv = entity.get_module_inventory()
     if not inv then return list end
     for i = 1, #inv do
         local stack = inv[i]
@@ -35,19 +36,10 @@ local function module_list(entity)
     return list
 end
 
-local function recipe_name_of(entity)
-    -- 2.1 get_recipe returns (prototype, quality); the first return is the recipe.
-    local ok, r = pcall(function() return entity.get_recipe() end)
-    if ok and r then return r.name end
-    local ok2, prev = pcall(function() return entity.previous_recipe end)
-    if ok2 and prev then return prev.name end
-    return nil
-end
-
 local function entity_payload(entity, opened)
     if not (entity and entity.valid) then return nil end
     local t = entity.type
-    if not (CRAFTING_TYPES[t] or MINING_TYPES[t]) then return nil end
+    if not (context.CRAFT_TYPES[t] or context.MINE_TYPES[t]) then return nil end
     local p = {
         name = entity.name, type = t,
         unit_number = entity.unit_number,
@@ -58,12 +50,14 @@ local function entity_payload(entity, opened)
         modules = module_list(entity),
         opened = opened or false,
     }
-    if CRAFTING_TYPES[t] then
-        p.recipe = recipe_name_of(entity)
+    if context.CRAFT_TYPES[t] then
+        local rp = context.recipe_of(entity)
+        p.recipe = rp and rp.name or nil
         p.crafting_speed = safe_number(entity.crafting_speed)
-    elseif MINING_TYPES[t] then
-        p.mining_speed = safe_number(entity.mining_speed)
-        if entity.mining_target then p.mining_target = entity.mining_target.name end
+    else
+        p.mining_speed = safe_number(context.drill_speed(entity))
+        local target = context.drill_target(entity)
+        if target then p.mining_target = target.name end
     end
     return p
 end
@@ -98,26 +92,21 @@ end
 
 -- ───── init ─────
 
-local function setup_all_players()
-    for _, player in pairs(game.players) do
-        gui.ensure_setup(player)
-    end
-end
-
 script.on_init(function()
     storage.players = {}
+    tech.reset()
     calculator.rebuild_caches()
-    setup_all_players()
+    tech.rebuild_static()
+    for _, player in pairs(game.players) do gui.ensure_setup(player) end
 end)
 
 script.on_configuration_changed(function()
     storage.players = storage.players or {}
+    -- Prototypes (recipes, machines, technologies) may have changed: start over.
+    tech.reset()
     calculator.rebuild_caches()
-    setup_all_players()
-end)
-
-script.on_load(function()
-    -- No access to game/prototypes here. Caches rebuild lazily on first solve.
+    tech.rebuild_static()
+    for _, player in pairs(game.players) do gui.rebuild(player) end
 end)
 
 script.on_event(defines.events.on_player_created, function(event)
@@ -134,10 +123,38 @@ script.on_event(defines.events.on_player_removed, function(event)
     if storage.players then storage.players[event.player_index] = nil end
 end)
 
+script.on_event(defines.events.on_player_changed_force, function(event)
+    local player = game.get_player(event.player_index)
+    if player then gui.refresh(player, true) end
+end)
+
+-- ───── research tracking ─────
+
+script.on_event({ defines.events.on_research_finished, defines.events.on_research_reversed }, function(event)
+    tech.mark_dirty(event.research.force)
+end)
+
+script.on_event({ defines.events.on_technology_effects_reset, defines.events.on_force_reset }, function(event)
+    tech.mark_dirty(event.force)
+end)
+
+script.on_event(defines.events.on_forces_merged, function(event)
+    tech.forget(event.source_index)
+    tech.mark_dirty(event.destination)
+end)
+
+script.on_nth_tick(TECH_RECHECK_INTERVAL, function()
+    tech.mark_all_dirty()
+end)
+
 -- ───── GUI events ─────
 
 script.on_event(defines.events.on_gui_click, function(event)
     gui.on_click(event)
+end)
+
+script.on_event(defines.events.on_gui_checked_state_changed, function(event)
+    gui.on_checked(event)
 end)
 
 script.on_event(defines.events.on_gui_elem_changed, function(event)
@@ -156,24 +173,19 @@ script.on_event(defines.events.on_gui_location_changed, function(event)
     gui.on_location_changed(event)
 end)
 
--- Refresh when the player opens or closes an entity GUI (immediate response).
-script.on_event(defines.events.on_gui_opened, function(event)
-    local player = game.get_player(event.player_index)
-    if player then gui.refresh(player) end
-end)
-
-script.on_event(defines.events.on_gui_closed, function(event)
-    local player = game.get_player(event.player_index)
-    if player then gui.refresh(player) end
-end)
-
--- Also recompute when a player changes the recipe in a crafter.
-script.on_event(defines.events.on_player_selected_area, function(event)
+-- Respond immediately to hovering / opening a machine instead of waiting for the tick.
+script.on_event({
+    defines.events.on_selected_entity_changed,
+    defines.events.on_gui_opened,
+    defines.events.on_gui_closed,
+}, function(event)
     local player = game.get_player(event.player_index)
     if player then gui.refresh(player) end
 end)
 
 -- ───── periodic refresh ─────
+-- Catches recipe / module / beacon changes on the hovered machine. Cheap: the
+-- panel only redraws when the computed key changes.
 
 script.on_nth_tick(REFRESH_INTERVAL, function()
     for _, player in pairs(game.connected_players) do

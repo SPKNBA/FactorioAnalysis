@@ -14,3 +14,6 @@ data/recipes.pretty.json
 .DS_Store
 .idea/
 .vscode/
+
+# Headless mod test runs
+.test-run/

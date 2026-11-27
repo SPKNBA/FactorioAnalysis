@@ -1,0 +1,9 @@
+{
+    "name": "fhud-test",
+    "version": "0.1.0",
+    "title": "Factorio HUD in-engine tests",
+    "author": "FactorioAnalysis",
+    "factorio_version": "2.1",
+    "dependencies": ["base", "space-age", "factorio-hud-bridge"],
+    "description": "Headless test suite for factorio-hud-bridge. Run via scripts/test_mod.sh; never enable in a real save."
+}

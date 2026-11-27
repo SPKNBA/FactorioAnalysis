@@ -1,68 +1,98 @@
 -- Production-chain calculator. Walks prototypes.recipe + prototypes.entity.
 --
 -- solve(product, rate, opts) -> {
---   root = {name, rate, kind, recipe, machine, machines, byproducts, children, note},
---   machines = { [entity_name] = count },
---   raws = { [item_name] = rate },
---   byproducts = { [item_name] = rate },
+--   root       = node tree,
+--   machines   = { [entity_name] = count },   -- "character" means hand-crafting
+--   raws       = { [item_or_fluid] = rate },
+--   byproducts = { [item_or_fluid] = rate },
+--   locked     = { [item_or_fluid] = { rate, reason, recipe, machine } },
 -- }
 --
 -- opts:
---   root_machine_name       -- entity prototype to use at the root (overrides fastest pick)
---   root_machine_speed      -- effective crafting_speed to use at the root
---   root_productivity_bonus -- additive fraction (0.3 = +30%)
+--   tech               research snapshot from scripts/tech.lua; nil = ignore research
+--                      (every recipe and machine allowed, no research bonuses)
+--   root_recipe        LuaRecipePrototype the linked root machine actually runs
+--   root_machine_name  entity prototype name of the linked root machine
+--   root_machine_speed effective crafting / mining speed of the root machine
+--   root_productivity  total productivity of the root machine (already capped)
+--   root_yield         multiplier on the root drill's per-cycle output (infinite resources)
+--
+-- locked[x].reason is one of:
+--   "recipe"       no unlocked recipe makes x            (.recipe = best locked candidate)
+--   "machine"      recipe/resource is fine but no unlocked building can run it
+--                                                        (.machine = best locked building)
+--   "fluid-mining" x is a resource that needs mining-with-fluid research
+--
+-- Engine facts this relies on (measured on 2.1.25 — see tests/fhud-test):
+--   * recipe.get_product_amount(i, prod) applies probabilities and
+--     ignored_by_productivity but NOT allowed_effects and NOT the
+--     maximum_productivity cap, so callers do both.
+--   * A machine's base effect (foundry / EM plant +50%) only counts when the recipe
+--     allows productivity; research productivity is added on top of machine effects.
+--   * Mining with a required fluid uses fluid_amount / 10 per mining cycle;
+--     productivity bonus output needs no extra fluid.
 
 local defaults = require("scripts.defaults")
 
 local M = {}
 
--- ───── caches rebuilt on_init / on_configuration_changed ─────
+local CRAFTER_TYPES = { ["assembling-machine"] = true, ["furnace"] = true, ["rocket-silo"] = true }
+M.CRAFTER_TYPES = CRAFTER_TYPES
 
-local producers_cache = nil          -- product-name -> { recipe_prototype, ... }
-local crafters_by_cat_cache = nil    -- category -> { entity_prototype, ... }
-local miners_by_cat_cache = nil      -- resource_category -> { entity_prototype, ... }
-local resource_cache = nil           -- product-name -> resource_prototype (first one found)
+local MAX_DEPTH = 40
+local LOW_SCORE = -80   -- recycling / barrel recipes: only used when nothing else makes the product
+
+-- ───── caches (derived from prototypes only, so module-local is desync-safe) ─────
+
+local producers_cache = nil        -- product -> { LuaRecipePrototype, ... }
+local crafters_by_cat_cache = nil  -- crafting category -> { LuaEntityPrototype, ... }
+local miners_by_cat_cache = nil    -- resource category -> { LuaEntityPrototype, ... }
+local resource_cache = nil         -- product -> resource LuaEntityPrototype
+local all_crafters = nil           -- every non-hidden crafting machine prototype
+local all_miners = nil             -- every non-hidden mining drill prototype
 
 local function build_caches()
-    producers_cache = {}
-    crafters_by_cat_cache = {}
-    miners_by_cat_cache = {}
-    resource_cache = {}
+    producers_cache, crafters_by_cat_cache, miners_by_cat_cache, resource_cache = {}, {}, {}, {}
+    all_crafters, all_miners = {}, {}
 
     for _, recipe in pairs(prototypes.recipe) do
         for _, prod in pairs(recipe.products) do
-            local name = prod.name
-            producers_cache[name] = producers_cache[name] or {}
-            table.insert(producers_cache[name], recipe)
+            local list = producers_cache[prod.name]
+            if not list then
+                list = {}
+                producers_cache[prod.name] = list
+            end
+            list[#list + 1] = recipe
         end
     end
 
     for _, ent in pairs(prototypes.entity) do
         local t = ent.type
-        if t == "assembling-machine" or t == "furnace" or t == "rocket-silo" then
-            local cats = ent.crafting_categories
-            if cats then
-                for cat in pairs(cats) do
-                    crafters_by_cat_cache[cat] = crafters_by_cat_cache[cat] or {}
-                    table.insert(crafters_by_cat_cache[cat], ent)
+        if CRAFTER_TYPES[t] and not ent.hidden then
+            all_crafters[#all_crafters + 1] = ent
+            for cat in pairs(ent.crafting_categories or {}) do
+                local list = crafters_by_cat_cache[cat]
+                if not list then
+                    list = {}
+                    crafters_by_cat_cache[cat] = list
                 end
+                list[#list + 1] = ent
             end
-        elseif t == "mining-drill" then
-            local cats = ent.resource_categories
-            if cats then
-                for cat in pairs(cats) do
-                    miners_by_cat_cache[cat] = miners_by_cat_cache[cat] or {}
-                    table.insert(miners_by_cat_cache[cat], ent)
+        elseif t == "mining-drill" and not ent.hidden then
+            all_miners[#all_miners + 1] = ent
+            for cat in pairs(ent.resource_categories or {}) do
+                local list = miners_by_cat_cache[cat]
+                if not list then
+                    list = {}
+                    miners_by_cat_cache[cat] = list
                 end
+                list[#list + 1] = ent
             end
         elseif t == "resource" then
-            -- MineableProperties runtime: .products (array of Product), .mining_time,
-            -- optional .required_fluid / .fluid_amount. No '.minable' field —
-            -- accessing a missing key on a Factorio userdata throws.
             local mp = ent.mineable_properties
-            if mp and mp.products then
+            if mp and mp.minable and mp.products then
                 for _, p in pairs(mp.products) do
-                    resource_cache[p.name] = resource_cache[p.name] or ent
+                    if not resource_cache[p.name] then resource_cache[p.name] = ent end
                 end
             end
         end
@@ -77,240 +107,381 @@ local function ensure_caches()
     if not producers_cache then build_caches() end
 end
 
--- ───── picking recipes and machines ─────
+function M.producers_of(name)
+    ensure_caches()
+    return producers_cache[name] or {}
+end
+
+function M.all_machines()
+    ensure_caches()
+    return all_crafters, all_miners
+end
+
+function M.has_recipe_or_resource(name)
+    ensure_caches()
+    return producers_cache[name] ~= nil or resource_cache[name] ~= nil or defaults.raw[name] == true
+end
+
+-- ───── small shared helpers ─────
+
+function M.is_recycling(recipe)
+    for _, c in pairs(recipe.categories) do
+        if c == "recycling" then return true end
+    end
+    return recipe.name:find("recycling", 1, true) ~= nil
+end
+
+function M.allows_productivity(recipe)
+    local ae = recipe.allowed_effects
+    return ae ~= nil and ae.productivity == true
+end
+
+function M.clamp_productivity(recipe, p)
+    if p < 0 then return 0 end
+    local cap = recipe.maximum_productivity
+    if cap and p > cap then return cap end
+    return p
+end
+
+-- Average amount of one Product per action (2.1 splits the old .probability into
+-- independent_probability and a shared_probability range).
+function M.expected_amount(p)
+    local a = p.amount
+    if a == nil then a = ((p.amount_min or 0) + (p.amount_max or 0)) * 0.5 end
+    local prob = p.independent_probability or 1
+    local sp = p.shared_probability
+    if sp and sp.max and sp.min then prob = prob * (sp.max - sp.min) end
+    return a * prob + (p.extra_count_fraction or 0)
+end
+
+local function base_effect(machine)
+    -- effect_receiver only exists on crafters, drills, labs, agricultural towers.
+    local ok, er = pcall(function() return machine.effect_receiver end)
+    if ok and er and er.base_effect then return er.base_effect end
+    return {}
+end
+
+local function product_index(recipe, product_name)
+    for i, p in pairs(recipe.products) do
+        if p.name == product_name then return i end
+    end
+    return nil
+end
+
+local function copy_path(path, add)
+    local p = {}
+    for k, v in pairs(path) do p[k] = v end
+    p[add] = true
+    return p
+end
+
+-- ───── picking recipes ─────
 
 local function score_recipe(r, product)
     local n = r.name
-    if n:find("recycling", 1, true) then return -100 end
-    if n:find("barrel", 1, true) then return -80 end
     -- self-looping recipe (ingredient includes the same product): low priority
+    local self_loop = false
     for _, ing in pairs(r.ingredients) do
-        if ing.name == product then return -50 end
+        if ing.name == product then
+            self_loop = true
+            break
+        end
     end
+    -- Recycling an item back into itself (holmium-ore-recycling) is never a source;
+    -- real recycling sources (scrap-recycling -> holmium ore) rank above it.
+    if n:find("recycling", 1, true) then return self_loop and -150 or -100 end
+    if n:find("barrel", 1, true) then return -80 end
+    if self_loop then return -50 end
     if n == product then return 100 end
     if r.main_product and r.main_product.name == product then return 80 end
     return 10
 end
 
-local function default_recipe_for(product)
+local function recipe_usable(recipe, tech)
+    return tech == nil or tech.enabled[recipe.name] == true
+end
+
+-- Returns (recipe, nil) when a usable recipe exists, (nil, hint) when every real
+-- recipe is still locked (hint = the one to research), or (nil, nil) when nothing
+-- makes the product at all.
+local function choose_recipe(product, tech)
     local ov = defaults.overrides[product]
-    if ov == "__raw__" then return nil end
-    if ov and prototypes.recipe[ov] then return prototypes.recipe[ov] end
-    local prods = producers_cache[product] or {}
-    local best, best_s = nil, -math.huge
-    for _, r in ipairs(prods) do
-        local s = score_recipe(r, product)
-        if s > best_s then best, best_s = r, s end
-    end
-    return best
-end
+    if ov == "__raw__" then return nil, nil end
 
--- Factorio 2.1:
---   crafter prototype:  get_crafting_speed(quality?) — method (crafting speed
---                       scales with Space Age quality tiers, so it's parametric)
---   drill  prototype:   .mining_speed — still a plain read-only field
-local function proto_crafting_speed(ent) return ent.get_crafting_speed() end
-local function proto_mining_speed(ent)   return ent.mining_speed or 0 end
-
-local function fastest_crafter_for_recipe(recipe)
-    -- Factorio 2.1: LuaRecipePrototype.categories is a read-only array of
-    -- category strings (replaces the old singular .category). Union all
-    -- eligible crafters and take the fastest.
-    local best, best_speed = nil, -1
-    for _, cat in pairs(recipe.categories or {}) do
-        for _, m in ipairs(crafters_by_cat_cache[cat] or {}) do
-            local s = proto_crafting_speed(m)
-            if s > best_speed then best, best_speed = m, s end
-        end
-    end
-    return best
-end
-
-local function fastest_miner_for(resource)
-    local cat = resource.resource_category
-    local best, best_speed = nil, -1
-    for _, d in ipairs(miners_by_cat_cache[cat] or {}) do
-        local s = proto_mining_speed(d)
-        if s > best_speed then best, best_speed = d, s end
-    end
-    return best
-end
-
--- ───── product queries used by the GUI picker ─────
-
-function M.has_recipe_or_resource(name)
-    ensure_caches()
-    if producers_cache[name] then return true end
-    if resource_cache[name] then return true end
-    if defaults.raw[name] then return true end
-    return false
-end
-
--- ───── the solver ─────
-
--- Factorio 2.1 exposes recipe.get_product_amount(product_index, productivity?) which
--- internally handles independent_probability (the old .probability was removed),
--- extra_count_fraction, ignored_by_productivity, amount_min/amount_max, and the
--- recipe's maximum_productivity cap. We use it instead of reimplementing the math.
-local function product_index(recipe, product_name)
-    for i, p in pairs(recipe.products) do
-        if p.name == product_name then return i, p end
-    end
-    return nil, nil
-end
-
--- For the fallback mining computation we still need the per-action amount directly.
-local function product_base_amount(p)
-    if p.amount then return p.amount end
-    return ((p.amount_min or 0) + (p.amount_max or 0)) * 0.5
-end
-
-local function mine_node(product, rate, resource, machine_totals, raw_totals)
-    raw_totals[product] = (raw_totals[product] or 0) + rate
-
-    local mp = resource.mineable_properties
-    local per_action = 1
-    for _, p in pairs(mp.products or {}) do
-        if p.name == product then
-            per_action = product_base_amount(p)
-            if per_action <= 0 then per_action = 1 end
-            break
-        end
-    end
-
-    local drill = fastest_miner_for(resource)
-    local node = {
-        name = product, rate = rate, kind = "mine",
-        drill = drill, drills_needed = 0,
-        fluid_input = nil, children = {}, byproducts = {},
-        note = "mining " .. resource.name,
-    }
-    if drill then
-        local per_drill = proto_mining_speed(drill) * per_action / mp.mining_time
-        if per_drill > 0 then
-            node.drills_needed = rate / per_drill
-        end
-        machine_totals[drill.name] = (machine_totals[drill.name] or 0) + node.drills_needed
-        if mp.required_fluid and mp.fluid_amount and mp.fluid_amount > 0 then
-            local fluid_per_mine = mp.fluid_amount / per_action
-            node.fluid_input = { name = mp.required_fluid, rate = fluid_per_mine * rate }
-        end
-    end
-    return node
-end
-
-local function build(product, rate, path, opts, machine_totals, raw_totals, byproduct_totals)
-    if rate <= 0 then
-        return { name = product, rate = 0, kind = "raw", note = "zero demand", children = {}, byproducts = {} }
-    end
-
-    if defaults.raw[product] then
-        raw_totals[product] = (raw_totals[product] or 0) + rate
-        return { name = product, rate = rate, kind = "raw", note = "raw (default)", children = {}, byproducts = {} }
-    end
-
-    -- Prefer mining when the product is a mineable resource.
-    local resource = resource_cache[product]
-    local recipe = nil
-    if resource then
-        return mine_node(product, rate, resource, machine_totals, raw_totals)
-    end
-
-    recipe = default_recipe_for(product)
-    if not recipe then
-        raw_totals[product] = (raw_totals[product] or 0) + rate
-        return { name = product, rate = rate, kind = "raw", note = "no recipe", children = {}, byproducts = {} }
-    end
-
-    if path[product] then
-        raw_totals[product] = (raw_totals[product] or 0) + rate
-        return {
-            name = product, rate = rate, kind = "raw", recipe = recipe,
-            note = "loop broken", children = {}, byproducts = {},
-        }
-    end
-
-    local prod_idx = product_index(recipe, product)
-    if not prod_idx then
-        raw_totals[product] = (raw_totals[product] or 0) + rate
-        return { name = product, rate = rate, kind = "raw",
-                 note = "recipe produces no " .. product, children = {}, byproducts = {} }
-    end
-
-    local is_root = (next(path) == nil)
-
-    local machine
-    if is_root and opts.root_machine_name and prototypes.entity[opts.root_machine_name] then
-        machine = prototypes.entity[opts.root_machine_name]
-    else
-        machine = fastest_crafter_for_recipe(recipe)
-    end
-    if not machine then
-        raw_totals[product] = (raw_totals[product] or 0) + rate
-        return { name = product, rate = rate, kind = "raw",
-                 note = "no crafter for " .. recipe.name,
-                 children = {}, byproducts = {} }
-    end
-
-    local machine_speed = proto_crafting_speed(machine)
-    local prod_bonus = 0
-    if is_root then
-        if opts.root_machine_speed and opts.root_machine_speed > 0 then
-            machine_speed = opts.root_machine_speed
-        end
-        if opts.root_productivity_bonus then
-            prod_bonus = opts.root_productivity_bonus
-        end
-    end
-
-    -- get_product_amount handles: independent_probability, ignored_by_productivity,
-    -- extra_count_fraction, amount_min/max, and the recipe's maximum_productivity cap.
-    -- If productivity isn't allowed by the recipe's allowed_effects, the cap is 0 and
-    -- the method returns the base amount regardless of the passed productivity.
-    local output_per_craft = recipe.get_product_amount(prod_idx, prod_bonus)
-    local crafts_per_sec = machine_speed / recipe.energy    -- recipe.energy = crafting time
-    local output_rate_per_machine = output_per_craft * crafts_per_sec
-    local machines_needed = 0
-    if output_rate_per_machine > 0 then
-        machines_needed = rate / output_rate_per_machine
-    end
-    machine_totals[machine.name] = (machine_totals[machine.name] or 0) + machines_needed
-
-    local crafts_per_sec_total = 0
-    if output_per_craft > 0 then
-        crafts_per_sec_total = rate / output_per_craft
-    end
-
-    local node = {
-        name = product, rate = rate, kind = "craft",
-        recipe = recipe, machine = machine, machines_needed = machines_needed,
-        crafts_per_sec_each = crafts_per_sec,
-        children = {}, byproducts = {},
-    }
-
-    -- Byproducts: same method, different product index.
-    for i, p in pairs(recipe.products) do
-        if p.name ~= product then
-            local bp_amount = recipe.get_product_amount(i, prod_bonus)
-            if bp_amount > 0 then
-                local bp_rate = bp_amount * crafts_per_sec_total
-                table.insert(node.byproducts, { name = p.name, rate = bp_rate })
-                byproduct_totals[p.name] = (byproduct_totals[p.name] or 0) + bp_rate
+    local first_locked_pref = nil
+    if type(ov) == "table" then
+        for _, rn in ipairs(ov) do
+            local r = prototypes.recipe[rn]
+            if r then
+                if recipe_usable(r, tech) then return r, nil end
+                first_locked_pref = first_locked_pref or r
             end
         end
     end
 
-    -- Children
-    local next_path = {}
-    for k, v in pairs(path) do next_path[k] = v end
-    next_path[product] = true
+    local best, best_s = nil, -math.huge            -- usable, normal score
+    local best_low, best_low_s = nil, -math.huge    -- usable, recycling/barrel
+    local locked, locked_s = nil, -math.huge        -- locked, normal score
+    local locked_low, locked_low_s = nil, -math.huge
+    for _, r in ipairs(producers_cache[product] or {}) do
+        local s = score_recipe(r, product)
+        local low = s <= LOW_SCORE
+        if recipe_usable(r, tech) then
+            if low then
+                if s > best_low_s then best_low, best_low_s = r, s end
+            elseif s > best_s then
+                best, best_s = r, s
+            end
+        else
+            if low then
+                if s > locked_low_s then locked_low, locked_low_s = r, s end
+            elseif s > locked_s then
+                locked, locked_s = r, s
+            end
+        end
+    end
 
+    if best then return best, nil end
+    -- Prefer "research the real recipe" over emptying barrels / recycling.
+    local hint = first_locked_pref or locked
+    if hint then return nil, hint end
+    if best_low then return best_low, nil end
+    return nil, locked_low
+end
+
+-- ───── picking machines ─────
+
+local function crafter_stats(m, allow_prod)
+    local be = base_effect(m)
+    local speed = (m.get_crafting_speed() or 0) * (1 + (be.speed or 0))
+    local prod = allow_prod and (be.productivity or 0) or 0
+    return speed * (1 + prod), speed, prod
+end
+
+-- Returns (machine, speed, machine_productivity, nil) or (nil, 0, 0, hint_machine).
+-- With research on and no building unlocked yet, falls back to hand-crafting.
+local function choose_crafter(recipe, tech)
+    local allow_prod = M.allows_productivity(recipe)
+    local best, best_tp, best_speed, best_prod = nil, -1, 0, 0
+    local hint, hint_tp = nil, -1
+    local seen = {}
+    for _, cat in pairs(recipe.categories) do
+        for _, m in ipairs(crafters_by_cat_cache[cat] or {}) do
+            if not seen[m.name] then
+                seen[m.name] = true
+                local tp, speed, prod = crafter_stats(m, allow_prod)
+                if tp > hint_tp then hint, hint_tp = m, tp end
+                if (tech == nil or tech.machines[m.name]) and tp > best_tp then
+                    best, best_tp, best_speed, best_prod = m, tp, speed, prod
+                end
+            end
+        end
+    end
+    if best then return best, best_speed, best_prod, nil end
+
+    if tech then
+        local ch = prototypes.entity["character"]
+        if ch then
+            local cats = ch.crafting_categories or {}
+            for _, cat in pairs(recipe.categories) do
+                if cats[cat] then
+                    return ch, (ch.get_crafting_speed() or 1) * (tech.hand_speed or 1), 0, nil
+                end
+            end
+        end
+    end
+    return nil, 0, 0, hint
+end
+
+local function drill_stats(d)
+    local be = base_effect(d)
+    local speed = (d.mining_speed or 0) * (1 + (be.speed or 0))
+    local prod = be.productivity or 0
+    return speed * (1 + prod), speed, prod
+end
+
+local function choose_drill(resource, tech)
+    local best, best_tp, best_speed, best_prod = nil, -1, 0, 0
+    local hint, hint_tp = nil, -1
+    for _, d in ipairs(miners_by_cat_cache[resource.resource_category] or {}) do
+        local tp, speed, prod = drill_stats(d)
+        if tp > hint_tp then hint, hint_tp = d, tp end
+        if (tech == nil or tech.machines[d.name]) and tp > best_tp then
+            best, best_tp, best_speed, best_prod = d, tp, speed, prod
+        end
+    end
+    if best then return best, best_speed, best_prod, nil end
+    return nil, 0, 0, hint
+end
+
+-- ───── the solver ─────
+
+local function raw_leaf(totals, product, rate, note)
+    totals.raws[product] = (totals.raws[product] or 0) + rate
+    return { name = product, rate = rate, kind = "raw", note = note, children = {}, byproducts = {} }
+end
+
+local function locked_leaf(totals, product, rate, reason, recipe, machine)
+    local l = totals.locked[product]
+    if not l then
+        l = {
+            rate = 0,
+            reason = reason,
+            recipe = recipe and recipe.name or nil,
+            machine = machine and machine.name or nil,
+        }
+        totals.locked[product] = l
+    end
+    l.rate = l.rate + rate
+    return { name = product, rate = rate, kind = "locked", reason = reason, children = {}, byproducts = {} }
+end
+
+local build -- forward declaration (mine_node recurses into it for mining fluids)
+
+local function mine_node(product, rate, resource, depth, path, opts, totals)
+    local tech = opts.tech
+    local mp = resource.mineable_properties
+
+    local per_action = 0
+    for _, p in pairs(mp.products or {}) do
+        if p.name == product then
+            per_action = M.expected_amount(p)
+            break
+        end
+    end
+    if per_action <= 0 then per_action = 1 end
+
+    local needs_fluid = mp.required_fluid ~= nil and (mp.fluid_amount or 0) > 0
+    if tech and needs_fluid and not tech.mining_with_fluid then
+        return locked_leaf(totals, product, rate, "fluid-mining", nil, nil)
+    end
+
+    local drill, speed, prod
+    local root = depth == 0 and opts.root_machine_name and prototypes.entity[opts.root_machine_name]
+    if root and root.type == "mining-drill" then
+        drill = root
+        speed = opts.root_machine_speed or root.mining_speed or 0
+        prod = opts.root_productivity or 0
+        per_action = per_action * (opts.root_yield or 1)
+    else
+        local hint
+        drill, speed, prod, hint = choose_drill(resource, tech)
+        if not drill then
+            if tech and hint then return locked_leaf(totals, product, rate, "machine", nil, hint) end
+            return raw_leaf(totals, product, rate, "no drill for " .. resource.name)
+        end
+        if tech then prod = prod + (tech.mining_prod or 0) end
+        if prod < 0 then prod = 0 end
+    end
+
+    totals.raws[product] = (totals.raws[product] or 0) + rate
+    local per_drill = speed * per_action / mp.mining_time * (1 + prod)
+    local drills_needed = 0
+    if per_drill > 0 then drills_needed = rate / per_drill end
+    totals.machines[drill.name] = (totals.machines[drill.name] or 0) + drills_needed
+
+    local node = {
+        name = product, rate = rate, kind = "mine",
+        resource = resource.name, machine = drill.name, machines_needed = drills_needed,
+        children = {}, byproducts = {},
+    }
+
+    if needs_fluid then
+        local cycles_per_sec = rate / (per_action * (1 + prod))
+        local fluid_rate = cycles_per_sec * mp.fluid_amount / 10
+        node.children[1] = build(mp.required_fluid, fluid_rate, depth + 1, copy_path(path, product), opts, totals)
+    end
+    return node
+end
+
+build = function(product, rate, depth, path, opts, totals)
+    if rate <= 0 then
+        return { name = product, rate = 0, kind = "raw", note = "zero demand", children = {}, byproducts = {} }
+    end
+    if defaults.raw[product] then
+        return raw_leaf(totals, product, rate, "raw (default)")
+    end
+
+    local tech = opts.tech
+    local is_root = depth == 0
+
+    local recipe, hint_recipe
+    if is_root and opts.root_recipe then
+        -- Linked machine: it is already built and running this exact recipe.
+        recipe = opts.root_recipe
+    else
+        local resource = resource_cache[product]
+        if resource then
+            return mine_node(product, rate, resource, depth, path, opts, totals)
+        end
+        recipe, hint_recipe = choose_recipe(product, tech)
+    end
+
+    if not recipe then
+        if hint_recipe then return locked_leaf(totals, product, rate, "recipe", hint_recipe, nil) end
+        return raw_leaf(totals, product, rate, "no recipe")
+    end
+    if path[product] or depth >= MAX_DEPTH then
+        return raw_leaf(totals, product, rate, "loop broken")
+    end
+
+    local prod_idx = product_index(recipe, product)
+    if not prod_idx then
+        return raw_leaf(totals, product, rate, "recipe produces no " .. product)
+    end
+
+    local machine, speed, total_prod
+    local root_machine = is_root and opts.root_machine_name and prototypes.entity[opts.root_machine_name]
+    if root_machine and CRAFTER_TYPES[root_machine.type] then
+        machine = root_machine
+        speed = opts.root_machine_speed or (root_machine.get_crafting_speed() or 0)
+        total_prod = opts.root_productivity or 0
+    else
+        local machine_prod, hint
+        machine, speed, machine_prod, hint = choose_crafter(recipe, tech)
+        if not machine then
+            if tech and hint then return locked_leaf(totals, product, rate, "machine", recipe, hint) end
+            return raw_leaf(totals, product, rate, "no crafter for " .. recipe.name)
+        end
+        local research_prod = 0
+        if tech and machine.type ~= "character" then
+            research_prod = tech.recipe_prod[recipe.name] or 0
+        end
+        total_prod = M.clamp_productivity(recipe, machine_prod + research_prod)
+    end
+
+    local output_per_craft = recipe.get_product_amount(prod_idx, total_prod)
+    local crafts_per_sec_each = 0
+    if recipe.energy > 0 then crafts_per_sec_each = speed / recipe.energy end
+    local per_machine = output_per_craft * crafts_per_sec_each
+    local machines_needed = 0
+    if per_machine > 0 then machines_needed = rate / per_machine end
+    totals.machines[machine.name] = (totals.machines[machine.name] or 0) + machines_needed
+
+    local crafts_total = 0
+    if output_per_craft > 0 then crafts_total = rate / output_per_craft end
+
+    local node = {
+        name = product, rate = rate, kind = "craft",
+        recipe = recipe.name, machine = machine.name, machines_needed = machines_needed,
+        productivity = total_prod,
+        children = {}, byproducts = {},
+    }
+
+    for i, p in pairs(recipe.products) do
+        if p.name ~= product then
+            local bp_rate = recipe.get_product_amount(i, total_prod) * crafts_total
+            if bp_rate > 0 then
+                node.byproducts[#node.byproducts + 1] = { name = p.name, rate = bp_rate }
+                totals.byproducts[p.name] = (totals.byproducts[p.name] or 0) + bp_rate
+            end
+        end
+    end
+
+    local next_path = copy_path(path, product)
     for _, ing in pairs(recipe.ingredients) do
-        local ing_rate = ing.amount * crafts_per_sec_total
-        local child = build(ing.name, ing_rate, next_path, {
-            -- children use their own defaults, not the root's overrides
-        }, machine_totals, raw_totals, byproduct_totals)
-        table.insert(node.children, child)
+        local child = build(ing.name, ing.amount * crafts_total, depth + 1, next_path, opts, totals)
+        node.children[#node.children + 1] = child
     end
 
     return node
@@ -319,13 +490,14 @@ end
 function M.solve(product, rate, opts)
     ensure_caches()
     opts = opts or {}
-    local machine_totals, raw_totals, byproduct_totals = {}, {}, {}
-    local root = build(product, rate, {}, opts, machine_totals, raw_totals, byproduct_totals)
+    local totals = { machines = {}, raws = {}, byproducts = {}, locked = {} }
+    local root = build(product, rate, 0, {}, opts, totals)
     return {
         root = root,
-        machines = machine_totals,
-        raws = raw_totals,
-        byproducts = byproduct_totals,
+        machines = totals.machines,
+        raws = totals.raws,
+        byproducts = totals.byproducts,
+        locked = totals.locked,
     }
 end
 

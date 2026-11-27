@@ -21,6 +21,14 @@ Compact**, changing the width, the results area and the text size. Each size has
 standard height that only grows (then scrolls) when the chain needs more room. Your
 choice is remembered. The ⋮ button is reserved for future options.
 
+The **Totals | Structure** switch picks the view. **Totals** sums the chain as above.
+**Structure** shows the multi-level bill of materials: every part indented under
+the parent that consumes it, with the quantity per parent (×), the rate at the
+current target and the machines that part needs. Click **-** / **+** to collapse or
+expand a branch. A part used by several parents is shown in full once, then
+marked *see above*. For example, red science is copper plate (← copper ore) plus
+gear (← iron plate ← iron ore).
+
 When nothing is hovered, pick any item and a target rate in the **Make … at …** strip,
 or choose a belt speed from the **Belt speed…** dropdown: a full belt (yellow 15/s,
 red 30/s, blue 45/s, turbo 60/s) or one lane (half that). With "Use my research" on,

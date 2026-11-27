@@ -394,18 +394,24 @@ end
 -- Indented (multi-level) BOM from the top. ext_qty = units per 1 unit of top along
 -- that path. A shared part is fully expanded the first time and marked
 -- repeat = true (children omitted) after that, like "see above" on a printed BOM.
-function M.indented(s, max_rows)
+-- `collapsed` (optional set of part names) stops expansion below those parts;
+-- their rows get collapsed = true.
+function M.indented(s, max_rows, collapsed)
     max_rows = max_rows or 500
     local rows, expanded = {}, {}
     local function walk(name, depth, qty_per, ext, cycle)
         if #rows >= max_rows then return end
         local p = s.parts[name]
         local row = { depth = depth, name = name, kind = p.kind, qty_per = qty_per, ext_qty = ext,
-                      shared = #p.parents > 1, cycle = cycle or nil }
+                      shared = #p.parents > 1, cycle = cycle or nil, has_children = #p.children > 0 }
         rows[#rows + 1] = row
         if cycle then return end
         if expanded[name] then
             if #p.children > 0 then row["repeat"] = true end
+            return
+        end
+        if collapsed and collapsed[name] and #p.children > 0 then
+            row.collapsed = true
             return
         end
         expanded[name] = true

@@ -207,6 +207,15 @@ local function phase_bom_mid()
     sample.result = out
     export_bom("mid", "electronic-circuit", { tech = snap }, 15, { sample_inputs = sample })
 
+    -- Red science mBOM (what the HUD's Structure view shows), and collapsing a node.
+    local rs = bom.build("automation-science-pack", {})
+    local names = {}
+    for _, r in ipairs(bom.indented(rs)) do names[#names + 1] = string.rep(" ", r.depth) .. r.name end
+    local expect = { "automation-science-pack", " copper-plate", "  copper-ore", " iron-gear-wheel", "  iron-plate", "   iron-ore" }
+    check(table.concat(names, "|") == table.concat(expect, "|"), "red science BOM: pack <- copper plate <- ore; pack <- gear <- iron plate <- ore", ser(names))
+    local folded = bom.indented(rs, nil, { ["iron-gear-wheel"] = true })
+    check(#folded == 4 and folded[4].name == "iron-gear-wheel" and folded[4].collapsed, "collapsing the gear hides its subtree", ser(#folded))
+
     local n, d = bom.to_fraction(math.pi, 1000)
     check(n == 355 and d == 113, "to_fraction(pi, 1000) = 355/113", ser({ n, d }))
     n, d = bom.to_fraction(2 / 3, 1000)

@@ -14,12 +14,13 @@ local mod_gui = require("mod-gui")
 local calculator = require("scripts.calculator")
 local context = require("scripts.context")
 local tech = require("scripts.tech")
+local bom = require("scripts.bom")
 
 local M = {}
 
 -- Bump whenever the panel's element tree changes: panels built by an older
 -- version are destroyed and rebuilt on the next refresh.
-local LAYOUT = 6
+local LAYOUT = 7
 
 local DEFAULT_PRODUCT = "automation-science-pack"   -- red science
 
@@ -71,6 +72,9 @@ local function pstate(player)
     end
     if s.use_tech == nil then s.use_tech = true end   -- saves from before 0.4.0
     if s.size == nil then s.size = "normal" end
+    if s.view == nil then s.view = "totals" end          -- "totals" | "structure"
+    if s.collapsed == nil then s.collapsed = {} end      -- part name -> true (structure view)
+    if s.collapse_rev == nil then s.collapse_rev = 0 end
     -- One-time move off the old default (electronic circuits) for existing saves;
     -- an item the player picked themselves is left alone.
     if not s.default_v2 then
@@ -291,6 +295,17 @@ local function build_panel(player)
         tooltip = USE_TECH_TOOLTIP,
     }
     opts.add{ type = "label", name = "fhud_tech_summary", caption = "" }
+    local push = opts.add{ type = "empty-widget" }
+    push.style.horizontally_stretchable = true
+    opts.add{
+        type = "switch",
+        name = "fhud_view",
+        switch_state = (st.view == "structure") and "right" or "left",
+        left_label_caption = "Totals",
+        left_label_tooltip = "Machines, raw inputs and byproducts for the whole chain",
+        right_label_caption = "Structure",
+        right_label_tooltip = "The multi-level bill of materials: every part under the parent that uses it",
+    }
 
     -- Manual-input strip (visible only when not linked)
     local manual = panel.add{
@@ -369,6 +384,17 @@ local function build_panel(player)
     }
     add_table(sp, "fhud_locked", 3, { "left", "right", "left" })
 
+    sp.add{
+        type = "label",
+        name = "fhud_tree_header",
+        caption = "[font=" .. sz.bold .. "]Bill of materials[/font]",
+        tooltip = "Each part sits under the parent that consumes it.\n"
+            .. "×  quantity per 1 parent · rate at the current target · machines for that part.\n"
+            .. "Click + / - to expand or collapse. Shared parts are shown in full once, then 'see above'.",
+    }
+    local tree = add_table(sp, "fhud_tree", 4, { "left", "right", "right", "right" })
+    tree.style.horizontal_spacing = 10
+
     return panel
 end
 
@@ -386,6 +412,7 @@ local function clear_results(scroll)
     scroll.fhud_raws.clear()
     scroll.fhud_byproducts.clear()
     scroll.fhud_locked.clear()
+    scroll.fhud_tree.clear()
     set_section_visible(scroll, "fhud_byproducts", false)
     set_section_visible(scroll, "fhud_locked", false)
 end
@@ -487,6 +514,75 @@ local function render_locked(tbl, sol, force)
     return #names
 end
 
+local KIND_TAG = {
+    mined = GREY .. "  mined" .. END,
+    raw = GREY .. "  raw" .. END,
+    locked = "[color=255,150,60]  locked[/color]",
+}
+local TREE_MAX_ROWS = 400
+
+local function render_tree(tbl, s, x, rate, collapsed)
+    tbl.clear()
+    local rows = bom.indented(s, TREE_MAX_ROWS, collapsed)
+    for i, r in ipairs(rows) do
+        local cell = tbl.add{ type = "flow", name = "fhud_row_" .. i, direction = "horizontal" }
+        cell.style.left_margin = r.depth * 18
+        cell.style.horizontal_spacing = 4
+        cell.style.vertical_align = "center"
+        local toggle
+        if r.has_children and not r.cycle and not r["repeat"] then
+            toggle = cell.add{
+                type = "label",
+                name = "fhud_node_" .. i,
+                caption = r.collapsed and "[font=default-bold][color=255,200,90]+[/color][/font]"
+                    or "[font=default-bold][color=255,200,90]-[/color][/font]",
+                tooltip = r.collapsed and "Expand" or "Collapse",
+                tags = { fhud_part = r.name },
+            }
+        else
+            toggle = cell.add{ type = "label", caption = "" }
+        end
+        toggle.style.width = 10
+
+        local suffix = KIND_TAG[r.kind] or ""
+        if r["repeat"] then suffix = suffix .. GREY .. "  (see above)" .. END end
+        if r.cycle then suffix = suffix .. "[color=255,150,60]  (loop)[/color]" end
+        local tip = nil
+        if r.kind == "locked" then tip = "Needs research: see Needs research below" end
+        if r.shared then tip = (tip and (tip .. "\n") or "") .. "Used by more than one parent" end
+        local nl = cell.add{ type = "label", caption = { "", item_icon_tag(r.name), " ", display_name_of(r.name), suffix }, tooltip = tip }
+        if label_font ~= "default" then nl.style.font = label_font end
+
+        add_label(tbl, r.depth == 0 and "" or string.format("×%.4g", r.qty_per), "Per 1 of the parent above")
+        add_label(tbl, fmt_rate(r.ext_qty * rate, "sec"))
+        local m = x.part_machines[r.name]
+        local op = s.parts[r.name].op
+        if m and op and not r["repeat"] and not r.cycle then
+            add_label(tbl, string.format("[entity=%s] %s", op.machine, fmt_count(m)),
+                { "", entity_display_name(op.machine), " — total for this part, all parents" })
+        else
+            add_label(tbl, "")
+        end
+    end
+    if #rows >= TREE_MAX_ROWS then
+        add_label(tbl, GREY .. "… more (collapse parts to see the rest)" .. END)
+        add_label(tbl, "") add_label(tbl, "") add_label(tbl, "")
+    end
+    return #rows
+end
+
+local TOTALS_SECTIONS = { "fhud_machines", "fhud_raws", "fhud_byproducts" }
+
+-- Show the sections of the chosen view (byproducts / locked visibility is set on render).
+local function apply_view(scroll, view)
+    local structure = (view == "structure")
+    set_section_visible(scroll, "fhud_machines", not structure)
+    set_section_visible(scroll, "fhud_raws", not structure)
+    if structure then set_section_visible(scroll, "fhud_byproducts", false) end
+    scroll.fhud_tree_header.visible = structure
+    scroll.fhud_tree.visible = structure
+end
+
 local function linked_status(entity, info)
     if info.error then
         return { "", TAG_LINKED, entity_icon_tag(entity.name), " ", entity.localised_name,
@@ -542,6 +638,7 @@ local function refresh(player, force_redraw)
         key = table.concat({ "M", st.manual.product or "", num_key(st.manual.rate), st.manual.unit or "sec" }, "|")
     end
     key = key .. "|T" .. (use_tech and "1" or "0") .. "|V" .. snap.version .. "|F" .. force.index
+        .. "|W" .. st.view .. ":" .. st.collapse_rev
     if use_tech then
         local cur = force.current_research
         if cur then key = key .. "|R" .. cur.name .. ":" .. math.floor(force.research_progress * 20) end
@@ -561,6 +658,8 @@ local function refresh(player, force_redraw)
     else
         panel.fhud_options.fhud_tech_summary.caption = GREY .. "showing every recipe and building" .. END
     end
+    panel.fhud_options.fhud_view.switch_state = (st.view == "structure") and "right" or "left"
+    apply_view(scroll, st.view)
 
     if not info then
         -- Belt presets: unlocked belts only when respecting research.
@@ -614,6 +713,18 @@ local function refresh(player, force_redraw)
         clear_results(scroll)
         return
     end
+
+    if st.view == "structure" then
+        for _, name in ipairs(TOTALS_SECTIONS) do scroll[name].clear() end
+        local s = bom.build(product, solve_opts)
+        local x = bom.explode(s, rate)
+        render_tree(scroll.fhud_tree, s, x, rate, st.collapsed)
+        local n_locked = render_locked(scroll.fhud_locked, x, force)
+        set_section_visible(scroll, "fhud_locked", n_locked > 0)
+        return
+    end
+
+    scroll.fhud_tree.clear()
 
     local sol = calculator.solve(product, rate, solve_opts)
 
@@ -674,11 +785,30 @@ function M.on_click(event)
         st.follow = not st.follow
         elt.sprite = st.follow and "utility/play" or "utility/stop"
         refresh(player, true)
+    elseif n:sub(1, 10) == "fhud_node_" then
+        local part = elt.tags.fhud_part
+        if type(part) == "string" then
+            local st = pstate(player)
+            st.collapsed[part] = (not st.collapsed[part]) or nil
+            st.collapse_rev = st.collapse_rev + 1
+            refresh(player)
+        end
     elseif n:sub(1, 10) == "fhud_tech_" then
         local name = elt.tags.fhud_tech
         if type(name) == "string" and prototypes.technology[name] then
             player.open_technology_gui(name)
         end
+    end
+end
+
+function M.on_switch(event)
+    local player = game.get_player(event.player_index)
+    if not player then return end
+    local elt = event.element
+    if not (elt and elt.valid) then return end
+    if elt.name == "fhud_view" then
+        pstate(player).view = (elt.switch_state == "right") and "structure" or "totals"
+        refresh(player, true)
     end
 end
 

@@ -158,6 +158,10 @@ script.on_event(defines.events.on_gui_checked_state_changed, function(event)
     gui.on_checked(event)
 end)
 
+script.on_event(defines.events.on_gui_switch_state_changed, function(event)
+    gui.on_switch(event)
+end)
+
 script.on_event(defines.events.on_gui_elem_changed, function(event)
     gui.on_elem_changed(event)
 end)

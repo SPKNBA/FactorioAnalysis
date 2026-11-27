@@ -15,6 +15,7 @@ so the file is the channel. Standard library only; binds to localhost.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import json
 import threading
@@ -25,6 +26,10 @@ from pathlib import Path
 
 from .bom import EXPORT_DIR, ProductStructure, _as_dict
 from .flowgraph import PAGE, render_app
+
+# Changes whenever the page's CSS/JS changes, so an open page knows to reload instead of
+# dropping a new graph into an old stylesheet.
+STYLE = hashlib.sha1(PAGE.encode("utf-8")).hexdigest()[:12]
 
 LIVE_FILE = "live.json"
 POLL_SECONDS = 0.4
@@ -54,9 +59,11 @@ LIVE_SCRIPT = """<script>
 (() => {
   const badge = document.getElementById('live'), text = badge.querySelector('span');
   let version = %VERSION%;
+  const style = '%STYLE%';
   const stamp = () => new Date().toLocaleTimeString();
   const pull = async () => {
     const r = await fetch('/app', {cache: 'no-store'}); const d = await r.json();
+    if (d.style !== style) { location.reload(); return; }   // server has a newer page design
     if (d.version === version) return;
     version = d.version;
     document.getElementById('app').innerHTML = d.html; document.title = d.title;
@@ -120,7 +127,7 @@ class LiveState:
 
     def page(self) -> str:
         return PAGE.format(title=html.escape(self.title), app=self.app, extra_head=LIVE_HEAD,
-                           extra_body=LIVE_BODY, extra_script=LIVE_SCRIPT.replace("%VERSION%", str(self.version)))
+                           extra_body=LIVE_BODY, extra_script=LIVE_SCRIPT.replace("%VERSION%", str(self.version)).replace("%STYLE%", STYLE))
 
 
 def make_handler(state: LiveState):
@@ -140,7 +147,7 @@ def make_handler(state: LiveState):
             if self.path in ("/", "/index.html"):
                 self._send(200, state.page().encode("utf-8"), "text/html; charset=utf-8")
             elif self.path == "/app":
-                body = json.dumps({"version": state.version, "title": state.title,
+                body = json.dumps({"version": state.version, "style": STYLE, "title": state.title,
                                    "label": state.label, "html": state.app})
                 self._send(200, body.encode("utf-8"), "application/json")
             elif self.path == "/events":

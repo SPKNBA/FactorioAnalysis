@@ -36,8 +36,11 @@ from .bom import EXPORT_DIR, ProductStructure, _as_dict
 FACTORIO_DATA = Path(os.environ.get("FACTORIO_DATA", "/Applications/factorio.app/Contents/data"))
 ICON_PACKS = ("base", "space-age", "quality", "elevated-rails", "core")
 
-CARD_W, CARD_H = 256, 66          # px; Graphviz works in points (1/72 in)
+CARD_W, CARD_H = 340, 104         # px; Graphviz works in points (1/72 in)
 KIND_CLASS = {"manufactured": "made", "mined": "mined", "raw": "raw", "locked": "locked"}
+# Same colours as the CSS tokens, written onto the SVG too, so the graph never falls back to black
+# (e.g. a live page still holding an older stylesheet).
+KIND_HEX = {"made": "#8b7cf6", "mined": "#2dd4bf", "raw": "#8a8f98", "locked": "#f2994a", "loop": "#eb5757", "top": "#a5b4fc"}
 
 
 def pretty(name: str) -> str:
@@ -122,10 +125,10 @@ def build_dot(ps: ProductStructure, rate: float) -> graphviz.Digraph:
     fg = ps.flow_graph(rate)
     dot = graphviz.Digraph(
         "flow",
-        graph_attr={"rankdir": "LR", "nodesep": "0.45", "ranksep": "0.85", "splines": "spline", "pad": "0.4"},
+        graph_attr={"rankdir": "LR", "nodesep": "1.1", "ranksep": "1.9", "splines": "spline", "pad": "0.4"},
         node_attr={"shape": "box", "fixedsize": "true", "label": "",
                    "width": f"{CARD_W / 72:.3f}", "height": f"{CARD_H / 72:.3f}"},
-        edge_attr={"fontsize": "11", "fontname": "Helvetica"},
+        edge_attr={"arrowhead": "none"},
     )
     sources = [n for n in fg.nodes if not any(not d["cycle"] for _, _, d in fg.in_edges(n, data=True))]
     with dot.subgraph(name="sources") as s:
@@ -139,7 +142,7 @@ def build_dot(ps: ProductStructure, rate: float) -> graphviz.Digraph:
     for n in fg.nodes:
         dot.node(n)
     for child, parent, d in fg.edges(data=True):
-        dot.edge(child, parent, label=fmt_rate(d["flow"]), **({"constraint": "false"} if d["cycle"] else {}))
+        dot.edge(child, parent, **({"constraint": "false"} if d["cycle"] else {}))
     return dot
 
 
@@ -179,85 +182,162 @@ def layout_positions(ps: ProductStructure, rate: float = 1.0) -> dict[str, tuple
 
 # ───── drawing ─────
 
+KIND_LABEL = {"made": "made", "mined": "mined", "raw": "raw input", "locked": "needs research", "top": "output"}
+
+
+def _trim(s: str, n: int) -> str:
+    return s if len(s) <= n else s[: n - 1].rstrip() + "…"
+
+
+def _ports(names: list[str], centre: float) -> dict[str, float]:
+    """Spread several wires along one side of a card, in the order of the cards they come from."""
+    gap = min(16.0, CARD_H * 0.6 / max(1, len(names)))
+    return {n: centre + (i - (len(names) - 1) / 2) * gap for i, n in enumerate(names)}
+
+
+def _bezier_mid(p0, p1, p2, p3) -> tuple[float, float]:
+    return ((p0[0] + 3 * p1[0] + 3 * p2[0] + p3[0]) / 8, (p0[1] + 3 * p1[1] + 3 * p2[1] + p3[1]) / 8)
+
+
 def render_svg(ps: ProductStructure, rate: float, extra_icons: Iterable[str] = ()) -> str:
+    """The node space. Graphviz places the cards; the wires are drawn here as smooth S-curves
+    (horizontal tangents at both ends), coloured from the source part's kind to the target's,
+    over a blurred glow layer, with animated dots for the flow."""
     fg = ps.flow_graph(rate)
-    nodes, edges, width, height = _layout(ps, rate)
+    nodes, gv_edges, width, height = _layout(ps, rate)
+    routes = {(e["tail"], e["head"]): e["pts"] for e in gv_edges}
     flows = [d["flow"] for _, _, d in fg.edges(data=True)]
     max_flow = max(flows, default=1.0) or 1.0
     external = ps.explode(rate).external
     used: set[str] = set(extra_icons)
+    half_w, half_h = CARD_W / 2, CARD_H / 2
 
-    out = [f'<svg id="graph" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width:.0f} {height:.0f}" '
-           f'data-w="{width:.0f}" data-h="{height:.0f}" role="img" '
-           f'aria-label="Flow graph for {html.escape(pretty(ps.top))}">',
-           '<defs>' + "".join(
-               f'<marker id="arrow-{k}" class="arrow {k}" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="13" '
-               f'markerHeight="13" markerUnits="userSpaceOnUse" orient="auto"><path d="M0,1 L9,5 L0,9 z"/></marker>'
-               for k in ("made", "mined", "raw", "locked", "loop")) +
-           '<filter id="glow" x="-20%" y="-30%" width="140%" height="160%"><feGaussianBlur stdDeviation="6"/></filter>'
-           '</defs>', '<g class="layer-edges">']
+    def kind_of(n: str) -> str:
+        return "top" if n == ps.top else KIND_CLASS.get(ps.parts[n].kind, "raw")
 
-    for e in edges:
-        d = fg[e["tail"]][e["head"]]
-        w = 2 + 10 * math.sqrt(d["flow"] / max_flow)
-        p = e["pts"]
-        path = f"M{p[0][0]:.1f},{p[0][1]:.1f} " + " ".join(
-            f"C{p[i][0]:.1f},{p[i][1]:.1f} {p[i + 1][0]:.1f},{p[i + 1][1]:.1f} {p[i + 2][0]:.1f},{p[i + 2][1]:.1f}"
-            for i in range(1, len(p) - 2, 3))
-        if e["end"]:
-            path += f" L{e['end'][0]:.1f},{e['end'][1]:.1f}"
-        src_kind = KIND_CLASS.get(ps.parts[e["tail"]].kind, "raw")
-        cls = "edge loop" if d["cycle"] else f"edge from-{src_kind}"
-        marker = "loop" if d["cycle"] else src_kind
-        tip = f"{pretty(e['tail'])} → {pretty(e['head'])}: {fmt_rate(d['flow'])}" + (" (loop)" if d["cycle"] else "")
-        out.append(f'<g class="{cls}" data-from="{html.escape(e["tail"])}" data-to="{html.escape(e["head"])}">'
-                   f'<title>{html.escape(tip)}</title>'
-                   f'<path class="wire" d="{path}" stroke-width="{w:.1f}" marker-end="url(#arrow-{marker})"/>'
-                   f'<path class="pulse" d="{path}" stroke-width="{max(1.5, w / 3):.1f}"/>')
-        if e["lp"]:
-            label = fmt_rate(d["flow"])
-            lw = 10 + 6.4 * len(label)
-            lx, ly = e["lp"]
-            out.append(f'<g class="pill"><rect x="{lx - lw / 2:.1f}" y="{ly - 10:.1f}" width="{lw:.1f}" height="20" rx="10"/>'
-                       f'<text x="{lx:.1f}" y="{ly + 4:.1f}" text-anchor="middle">{label}</text></g>')
-        out.append("</g>")
-    out.append("</g><g class=\"layer-nodes\">")
+    def forward(t: str, h: str, d: dict) -> bool:
+        return not d["cycle"] and nodes[h][0] - nodes[t][0] > CARD_W * 0.6
 
+    # ports: forward wires leave the right side and enter the left side, ordered top to bottom
+    outs: dict[str, list[str]] = {}
+    ins: dict[str, list[str]] = {}
+    for t, h, d in fg.edges(data=True):
+        if forward(t, h, d):
+            outs.setdefault(t, []).append(h)
+            ins.setdefault(h, []).append(t)
+    out_y = {t: _ports(sorted(hs, key=lambda h: nodes[h][1]), nodes[t][1]) for t, hs in outs.items()}
+    in_y = {h: _ports(sorted(ts, key=lambda t: nodes[t][1]), nodes[h][1]) for h, ts in ins.items()}
+
+    grads, glows, wires, pills, sockets = [], [], [], [], []
+    bottom = height
+    for i, (t, h, d) in enumerate(fg.edges(data=True)):
+        (tx, ty), (hx, hy) = nodes[t], nodes[h]
+        if forward(t, h, d):
+            p0, p3 = (tx + half_w, out_y[t][h]), (hx - half_w, in_y[h][t])
+            pts = list(routes.get((t, h), []))
+            if len(pts) >= 7 and (len(pts) - 1) % 3 == 0:
+                # long wire: follow Graphviz's route around the cards in between,
+                # but start and end on our ports with flat (horizontal) tangents
+                pts[0], pts[-1] = p0, p3
+                pts[1] = (p0[0] + max(40.0, (pts[3][0] - p0[0]) * 0.55), p0[1])
+                pts[-2] = (p3[0] - max(40.0, (p3[0] - pts[-4][0]) * 0.55), p3[1])
+            else:
+                dx = max(60.0, (p3[0] - p0[0]) * 0.5)
+                pts = [p0, (p0[0] + dx, p0[1]), (p3[0] - dx, p3[1]), p3]
+        elif t == h:                                   # self-loop under the card
+            p0, p3 = (tx - 50, ty + half_h), (tx + 50, ty + half_h)
+            pts = [p0, (tx - 90, ty + half_h + 90), (tx + 90, ty + half_h + 90), p3]
+        else:                                          # loop / backward: swing under both cards
+            drop = 70 + 0.18 * abs(hx - tx)
+            p0, p3 = (tx, ty + half_h), (hx, hy + half_h)
+            pts = [p0, (tx, ty + half_h + drop), (hx, hy + half_h + drop), p3]
+        bottom = max(bottom, *(q[1] + 10 for q in pts))
+        path = f"M{pts[0][0]:.1f},{pts[0][1]:.1f} " + " ".join(
+            f"C{pts[k][0]:.1f},{pts[k][1]:.1f} {pts[k + 1][0]:.1f},{pts[k + 1][1]:.1f} {pts[k + 2][0]:.1f},{pts[k + 2][1]:.1f}"
+            for k in range(1, len(pts) - 2, 3))
+        a, b = ("loop", "loop") if d["cycle"] else (kind_of(t), kind_of(h))
+        grads.append(f'<linearGradient id="w{i}" gradientUnits="userSpaceOnUse" x1="{p0[0]:.1f}" y1="{p0[1]:.1f}" '
+                     f'x2="{p3[0]:.1f}" y2="{p3[1]:.1f}"><stop offset="0" class="sc-{a}" stop-color="{KIND_HEX[a]}"/><stop offset="1" class="sc-{b}" stop-color="{KIND_HEX[b]}"/></linearGradient>')
+        w = 2.5 + 6.5 * math.sqrt(d["flow"] / max_flow)
+        ends = f'data-from="{html.escape(t)}" data-to="{html.escape(h)}"'
+        glows.append(f'<path class="glow" {ends} d="{path}" fill="none" stroke-linecap="round" opacity=".45" stroke="url(#w{i})" stroke-width="{w * 2.6:.1f}"/>')
+        tip = f"{pretty(t)} → {pretty(h)}: {fmt_rate(d['flow'])}" + (" (loop)" if d["cycle"] else "")
+        cls = "edge loop" if d["cycle"] else f"edge from-{KIND_CLASS.get(ps.parts[t].kind, 'raw')}"
+        # dot spacing scales with the wire so thick flows read as fuller belts
+        gap = 10 + w * 1.4
+        wires.append(f'<g class="{cls}" {ends} style="--gap:{gap:.1f}px"><title>{html.escape(tip)}</title>'
+                     f'<path class="wire" d="{path}" fill="none" stroke-linecap="round" stroke="url(#w{i})" stroke-width="{w:.1f}"/>'
+                     f'<path class="pulse" d="{path}" fill="none" stroke="#fff" stroke-linecap="round" opacity="0" stroke-width="{max(1.6, w * 0.38):.1f}" '
+                     f'stroke-dasharray="0 {gap:.1f}"/></g>')
+        sockets.append(f'<circle class="socket sc-{b}" {ends} fill="{KIND_HEX[b]}" cx="{p3[0]:.1f}" cy="{p3[1]:.1f}" r="{w / 2 + 1.5:.1f}"/>')
+        segs = (len(pts) - 1) // 3
+        if segs % 2 == 0:                      # even: the joint in the middle
+            mx, my = pts[3 * segs // 2]
+        else:
+            k = 3 * (segs // 2)
+            mx, my = _bezier_mid(*pts[k:k + 4])
+        label = fmt_rate(d["flow"])
+        lw = 20 + 8.2 * len(label)
+        pills.append(f'<g class="pill" {ends}><rect x="{mx - lw / 2:.1f}" y="{my - 13:.1f}" width="{lw:.1f}" height="26" rx="13"/>'
+                     f'<text x="{mx:.1f}" y="{my + 4.5:.1f}" text-anchor="middle">{label}</text></g>')
+    height = max(height, bottom + 20)
+
+    cards, shadows = [], []
     for name, (cx, cy) in nodes.items():
         p = ps.parts[name]
         nd = fg.nodes[name]
         kind = KIND_CLASS.get(p.kind, "raw")
-        x, y = cx - CARD_W / 2, cy - CARD_H / 2
+        x, y = cx - half_w, cy - half_h
         top = name == ps.top
-        sub_icon, sub = "", ""
+        how = ""
         if p.op is not None and nd.get("machines") is not None:
-            sub_icon = icon_svg(p.op.machine, x + 62, y + 45, 14, used)
-            sub = f"{fmt_count(nd['machines'])} × {pretty(p.op.machine)}"
+            how = f"{fmt_count(nd['machines'])} × {pretty(p.op.machine)}"
         elif p.kind == "locked":
-            sub = "needs research"
+            how = "needs research"
         elif p.kind == "raw":
-            sub = "outside supply" if name in external else "raw input"
+            how = "outside supply" if name in external else "raw input"
         inputs = ", ".join(f"{pretty(c)} {fmt_rate(fg[c][name]['flow'])}" for c in fg.predecessors(name))
         users = ", ".join(pretty(u) for u in fg.successors(name))
         info = {"name": pretty(name), "kind": p.kind, "rate": fmt_rate(nd["rate"]), "level": p.llc,
                 "how": (f"{p.op.recipe or p.op.resource} in {pretty(p.op.machine)}" if p.op else ""),
                 "per": (f"{p.op.rate_per_machine:.3g}/s per machine" if p.op else ""),
-                "machines": sub, "inputs": inputs, "users": users,
+                "machines": how, "inputs": inputs, "users": users,
                 "byproducts": ", ".join(f"{pretty(b)} {fmt_rate(nd['rate'] * per)}" for b, per in p.op.byproducts) if p.op else ""}
-        out.append(
+        eyebrow = ("output" if top else KIND_LABEL[kind]).upper() + f" · L{p.llc}"
+        shadows.append(f'<rect x="{x + 4:.1f}" y="{y + 10:.1f}" width="{CARD_W - 8}" height="{CARD_H}" rx="18"/>')
+        tx = x + 94
+        cards.append(
             f'<g class="node {kind}{" top" if top else ""}" data-id="{html.escape(name)}" '
-            f"data-info='{html.escape(json.dumps(info), quote=True)}'>"
-            + (f'<rect class="halo" x="{x - 4:.1f}" y="{y - 4:.1f}" width="{CARD_W + 8}" height="{CARD_H + 8}" rx="14" filter="url(#glow)"/>' if top else "")
-            + f'<rect class="card" x="{x:.1f}" y="{y:.1f}" width="{CARD_W}" height="{CARD_H}" rx="12"/>'
-            f'<rect class="stripe" x="{x:.1f}" y="{y + 10:.1f}" width="4" height="{CARD_H - 20}" rx="2"/>'
-            f'<rect class="tile" x="{x + 12:.1f}" y="{y + 11:.1f}" width="44" height="44" rx="9"/>'
-            + icon_svg(name, x + 16, y + 15, 36, used)
-            + f'<text class="name" x="{x + 64:.1f}" y="{y + 24:.1f}">{html.escape(pretty(name)[:24])}</text>'
-            f'<text class="rate" x="{x + 64:.1f}" y="{y + 41:.1f}">{fmt_rate(nd["rate"])}</text>'
-            + sub_icon
-            + (f'<text class="sub" x="{x + (80 if sub_icon else 64):.1f}" y="{y + 56:.1f}">{html.escape(sub[:30])}</text>' if sub else "")
-            + "</g>")
-    out.append(f"</g><defs>{icon_defs(used)}</defs></svg>")
+            f"data-info='{html.escape(json.dumps(info), quote=True)}'><g class=\"lift\">"
+            f'<rect class="card" x="{x:.1f}" y="{y:.1f}" width="{CARD_W}" height="{CARD_H}" rx="18"/>'
+            f'<rect class="tint" x="{x:.1f}" y="{y:.1f}" width="{CARD_W}" height="{CARD_H}" rx="18" fill="url(#tint-{"top" if top else kind})"/>'
+            f'<rect class="tile" x="{x + 18:.1f}" y="{y + 22:.1f}" width="60" height="60" rx="13"/>'
+            + icon_svg(name, x + 24, y + 28, 48, used)
+            + f'<circle class="dot" cx="{tx + 3:.1f}" cy="{y + 27:.1f}" r="3.2"/>'
+            f'<text class="eyebrow" x="{tx + 12:.1f}" y="{y + 31:.1f}">{html.escape(eyebrow)}</text>'
+            f'<text class="name{" long" if len(pretty(name)) > 17 else ""}" x="{tx:.1f}" y="{y + 60:.1f}">{html.escape(_trim(pretty(name), 24))}</text>'
+            f'<text class="meta" x="{tx:.1f}" y="{y + 84:.1f}"><tspan class="rate">{fmt_rate(nd["rate"])}</tspan>'
+            + (f'<tspan class="how" dx="8">{html.escape(_trim(how, 21))}</tspan>' if how else "")
+            + "</text></g></g>")
+
+    out = [f'<svg id="graph" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width:.0f} {height:.0f}" '
+           f'data-w="{width:.0f}" data-h="{height:.0f}" role="img" '
+           f'aria-label="Flow graph for {html.escape(pretty(ps.top))}">',
+           "<defs>" + "".join(grads)
+           + "".join(f'<linearGradient id="tint-{k}" x1="0" y1="0" x2="1" y2="1">'
+                     f'<stop offset="0" class="sc-{k}" stop-color="{KIND_HEX[k]}" stop-opacity=".22"/><stop offset=".55" class="sc-{k}" stop-color="{KIND_HEX[k]}" stop-opacity="0"/></linearGradient>'
+                     for k in ("made", "mined", "raw", "locked", "top"))
+           + f'<filter id="blur" filterUnits="userSpaceOnUse" x="-100" y="-100" width="{width + 200:.0f}" height="{height + 200:.0f}">'
+             '<feGaussianBlur stdDeviation="7"/></filter>'
+           + f'<filter id="soft" filterUnits="userSpaceOnUse" x="-100" y="-100" width="{width + 200:.0f}" height="{height + 200:.0f}">'
+             '<feGaussianBlur stdDeviation="12"/></filter>'
+           + "</defs>",
+           '<g class="layer-shadows" filter="url(#soft)">' + "".join(shadows) + "</g>",
+           '<g class="layer-glow" filter="url(#blur)">' + "".join(glows) + "</g>",
+           '<g class="layer-edges">' + "".join(wires) + "".join(sockets) + "</g>",
+           '<g class="layer-nodes">' + "".join(cards) + "</g>",
+           '<g class="layer-pills">' + "".join(pills) + "</g>",
+           f"<defs>{icon_defs(used)}</defs></svg>"]
     return "\n".join(out)
 
 
@@ -268,83 +348,135 @@ PAGE_HEAD = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{title}</title>
 <style>
+/* Design tokens follow DESIGN.md (Linear, via awesome-design-md) plus its "Node space" section:
+   near-black canvas, surface ladder, hairlines; the graph is the one place that glows. */
 :root {{
-  --bg:#f4f3f0; --panel:#ffffff; --card:#ffffff; --tile:#f0eee9; --border:#dedbd4; --fg:#1f1e1c; --muted:#76736c;
-  --accent:#d9822b; --made:#3f6fd8; --mined:#2f9e5a; --raw:#8d8a83; --locked:#d9822b; --loop:#d64545;
-  --grid:#e4e1da; --shadow:0 1px 2px rgba(0,0,0,.06), 0 6px 18px rgba(0,0,0,.06);
+  color-scheme: dark;
+  --canvas:#08080b; --s1:#0f1013; --s2:#15161b; --s3:#1a1b21; --s4:#202128;
+  --hairline:#23252a; --hairline-strong:#34343a; --hairline-3:#3e3e44;
+  --ink:#f7f8f8; --ink-muted:#d0d6e0; --ink-subtle:#8a8f98; --ink-3:#62666d;
+  --primary:#5e6ad2; --primary-hover:#828fff; --primary-focus:#5e69d1;
+  /* kinds of part: the flow runs teal (mined) → violet (made) → lavender (output) */
+  --made:#8b7cf6; --mined:#2dd4bf; --raw:#8a8f98; --locked:#f2994a; --loop:#eb5757; --top:#a5b4fc;
+  /* names used by liveview.py */
+  --bg:var(--canvas); --panel:var(--s1); --card:var(--s2); --tile:var(--s4); --border:var(--hairline);
+  --fg:var(--ink); --muted:var(--ink-subtle); --accent:var(--primary); --shadow:none;
+  --font:"Inter", "SF Pro Display", -apple-system, system-ui, "Segoe UI", Roboto, sans-serif;
+  --mono:"JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace;
 }}
-@media (prefers-color-scheme: dark) {{ :root {{
-  --bg:#121317; --panel:#1a1c21; --card:#1f2228; --tile:#2a2d35; --border:#30343d; --fg:#ecebe6; --muted:#9a9aa3;
-  --accent:#f5a524; --made:#6e9cff; --mined:#4cc38a; --raw:#8f9098; --locked:#f0883e; --loop:#ff6b6b;
-  --grid:#1d2026; --shadow:0 1px 2px rgba(0,0,0,.4), 0 10px 30px rgba(0,0,0,.35);
-}} }}
+/* everything is sized in rem, and rem follows the window: 14px on a laptop, ~19px at 2560 wide, 22px max */
+html {{ font-size:clamp(14px, 0.42vw + 8px, 22px); height:100%; }}
 * {{ box-sizing:border-box; }}
-body {{ margin:0; background:var(--bg); color:var(--fg); font:14px/1.45 ui-sans-serif, -apple-system, system-ui, "Segoe UI", sans-serif; }}
-header {{ display:flex; flex-wrap:wrap; align-items:center; gap:16px 28px; padding:20px 24px 14px; }}
-.title {{ display:flex; align-items:center; gap:14px; }}
-.title .ico {{ border-radius:12px; background:var(--tile); padding:6px; width:56px; height:56px; }}
-h1 {{ margin:0; font-size:22px; letter-spacing:-.01em; }}
-.subtitle {{ color:var(--muted); font-size:13px; }}
-.stats {{ display:flex; flex-wrap:wrap; gap:10px; margin-left:auto; }}
-.stat {{ background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:8px 14px; min-width:96px; box-shadow:var(--shadow); }}
-.stat b {{ display:block; font-size:18px; font-variant-numeric:tabular-nums; }}
-.stat span {{ color:var(--muted); font-size:11px; text-transform:uppercase; letter-spacing:.06em; }}
-main {{ display:grid; grid-template-columns:minmax(0,1fr) 300px; gap:16px; padding:0 24px 24px; }}
-@media (max-width: 900px) {{ main {{ grid-template-columns:1fr; padding:0 16px 16px; }} header {{ padding:16px; }} }}
-.canvas {{ position:relative; height:calc(100vh - 140px); min-height:420px; border:1px solid var(--border); border-radius:16px;
-  background:var(--panel) radial-gradient(var(--grid) 1.2px, transparent 1.2px) 0 0/22px 22px; overflow:hidden; box-shadow:var(--shadow); }}
-#graph {{ width:100%; height:100%; cursor:grab; user-select:none; }}
+body {{ margin:0; min-height:100%; height:100vh; display:flex; flex-direction:column; overflow:hidden;
+  background:var(--canvas); color:var(--ink); font:400 1rem/1.5 var(--font); -webkit-font-smoothing:antialiased; }}
+#app {{ flex:1; min-height:0; display:flex; flex-direction:column; }}
+:focus-visible {{ outline:2px solid color-mix(in srgb, var(--primary-focus) 50%, transparent); outline-offset:2px; }}
+header {{ flex:none; display:flex; flex-wrap:wrap; align-items:center; gap:1rem 2rem; padding:1.25rem 1.5rem 1rem; }}
+.title {{ display:flex; align-items:center; gap:1rem; }}
+.title .ico {{ border-radius:.9rem; background:var(--s2); border:1px solid var(--hairline); padding:.4rem; width:3.6rem; height:3.6rem; }}
+h1 {{ margin:0; font-size:2rem; font-weight:600; line-height:1.15; letter-spacing:-0.04em; }}
+.subtitle {{ color:var(--ink-subtle); font-size:.93rem; margin-top:.15rem; }}
+.stats {{ display:flex; flex-wrap:wrap; gap:.5rem; margin-left:auto; }}
+.stat {{ background:var(--s1); border:1px solid var(--hairline); border-radius:.85rem; padding:.6rem 1.1rem; min-width:7rem;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.04); }}
+.stat b {{ display:block; font-size:1.45rem; font-weight:600; letter-spacing:-0.02em; font-variant-numeric:tabular-nums; }}
+.stat span {{ color:var(--ink-subtle); font-size:.8rem; font-weight:500; letter-spacing:.08em; text-transform:uppercase; }}
+/* the window is the page: panels left, the node space takes all the rest */
+main {{ flex:1; min-height:0; display:grid; grid-template-columns:clamp(18rem, 19vw, 26rem) minmax(0,1fr); grid-template-areas:"side graph";
+  gap:1rem; padding:0 1.5rem 1.5rem; }}
+aside {{ grid-area:side; display:flex; flex-direction:column; gap:.85rem; min-width:0; min-height:0; overflow:auto; scrollbar-width:thin; }}
+.canvas {{ grid-area:graph; position:relative; min-height:0; border:1px solid var(--hairline); border-radius:1.25rem; overflow:hidden;
+  background:
+    radial-gradient(ellipse 60% 50% at 85% 15%, color-mix(in srgb, var(--made) 9%, transparent), transparent 70%),
+    radial-gradient(ellipse 50% 50% at 10% 90%, color-mix(in srgb, var(--mined) 6%, transparent), transparent 70%),
+    linear-gradient(rgba(255,255,255,.028) 1px, transparent 1px) 0 0/48px 48px,
+    linear-gradient(90deg, rgba(255,255,255,.028) 1px, transparent 1px) 0 0/48px 48px,
+    var(--s1);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.05); }}
+@media (max-width: 1024px) {{
+  body {{ height:auto; overflow:auto; }}
+  main {{ grid-template-columns:1fr; grid-template-areas:"graph" "side"; padding:0 1rem 1rem; }}
+  .canvas {{ height:70vh; }} aside {{ overflow:visible; }} header {{ padding:1rem; }} .stats {{ margin-left:0; }} }}
+#graph {{ width:100%; height:100%; cursor:grab; user-select:none; display:block; }}
 #graph.dragging {{ cursor:grabbing; }}
-.controls {{ position:absolute; right:12px; top:12px; display:flex; gap:6px; }}
-.controls button {{ font:inherit; font-size:13px; min-width:34px; height:32px; padding:0 10px; border-radius:9px; border:1px solid var(--border);
-  background:var(--card); color:var(--fg); cursor:pointer; box-shadow:var(--shadow); }}
-.controls button:hover {{ border-color:var(--accent); }}
-.controls button[aria-pressed="true"] {{ background:var(--accent); color:#1b1408; border-color:var(--accent); }}
-.legend {{ position:absolute; left:12px; bottom:12px; display:flex; flex-wrap:wrap; gap:6px 14px; background:color-mix(in srgb, var(--card) 88%, transparent);
-  border:1px solid var(--border); border-radius:10px; padding:6px 12px; font-size:12px; color:var(--muted); backdrop-filter:blur(6px); }}
-.legend i {{ display:inline-block; width:10px; height:10px; border-radius:3px; margin-right:6px; vertical-align:-1px; }}
-aside {{ display:flex; flex-direction:column; gap:14px; }}
-.box {{ background:var(--panel); border:1px solid var(--border); border-radius:14px; padding:14px 16px; box-shadow:var(--shadow); }}
-.box h2 {{ margin:0 0 10px; font-size:12px; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); }}
-.row {{ display:grid; grid-template-columns:22px 1fr auto; gap:8px; align-items:center; padding:4px 0; }}
-.row .v {{ font-variant-numeric:tabular-nums; font-weight:600; }}
-.bar {{ grid-column:2 / 4; height:4px; border-radius:2px; background:var(--tile); overflow:hidden; margin-top:-2px; }}
-.bar i {{ display:block; height:100%; background:var(--mined); border-radius:2px; }}
+.controls {{ position:absolute; right:.85rem; top:.85rem; display:flex; gap:.25rem; padding:.25rem; background:color-mix(in srgb, var(--s3) 85%, transparent);
+  border:1px solid var(--hairline); border-radius:.85rem; backdrop-filter:blur(8px); }}
+.controls button {{ font:500 1rem/1.2 var(--font); min-width:2.6rem; height:2.3rem; padding:0 .85rem; border-radius:.6rem; border:1px solid transparent;
+  background:transparent; color:var(--ink-muted); cursor:pointer; transition:background .12s, color .12s; }}
+.controls button:hover {{ background:var(--s4); color:var(--ink); border-color:var(--hairline-strong); }}
+.controls button[aria-pressed="true"] {{ background:var(--primary); color:#fff; }}
+.controls button[aria-pressed="true"]:hover {{ background:var(--primary-hover); border-color:transparent; }}
+.legend {{ position:absolute; left:.85rem; bottom:.85rem; display:flex; flex-wrap:wrap; gap:.3rem 1rem; background:color-mix(in srgb, var(--s3) 85%, transparent);
+  border:1px solid var(--hairline); border-radius:9999px; padding:.4rem 1rem; font-size:.85rem; color:var(--ink-subtle); backdrop-filter:blur(8px); }}
+.legend i {{ display:inline-block; width:.55rem; height:.55rem; border-radius:50%; margin-right:.4rem; box-shadow:0 0 8px currentColor; }}
+.box {{ background:var(--s1); border:1px solid var(--hairline); border-radius:.9rem; padding:1.1rem; box-shadow:inset 0 1px 0 rgba(255,255,255,.04); }}
+.box h2 {{ margin:0 0 .7rem; font-size:.8rem; font-weight:600; letter-spacing:.1em; text-transform:uppercase; color:var(--ink-subtle); }}
+.box p {{ color:var(--ink-muted); margin:0 0 .6rem; }}
+.box code {{ font:.93rem var(--mono); background:var(--s3); border:1px solid var(--hairline); border-radius:.4rem; padding:.05rem .4rem; }}
+.row {{ display:grid; grid-template-columns:1.6rem 1fr auto; gap:.6rem; align-items:center; padding:.4rem 0; border-bottom:1px solid var(--hairline); }}
+.row:last-child {{ border-bottom:0; }}
+.row .ico {{ width:1.5rem; height:1.5rem; }}
+.row span:nth-child(2) {{ color:var(--ink-muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }}
+.row .v {{ font:500 .93rem var(--mono); color:var(--ink); }}
+.bar {{ grid-column:2 / 4; height:3px; border-radius:2px; background:var(--s4); overflow:hidden; margin:-.15rem 0 .15rem; }}
+.bar i {{ display:block; height:100%; background:linear-gradient(90deg, var(--mined), var(--made)); border-radius:2px; }}
 .ico {{ display:inline-block; flex:none; }}
-.ico.mono {{ background:var(--tile); border-radius:5px; }}
-.ratio {{ font-size:13px; color:var(--muted); }} .ratio b {{ color:var(--fg); }}
-/* graph */
-svg text {{ font-family:ui-sans-serif, -apple-system, system-ui, "Segoe UI", sans-serif; }}
-.card {{ fill:var(--card); stroke:var(--border); stroke-width:1.2; }}
-.tile {{ fill:var(--tile); }}
-.node .name {{ font-size:13.5px; font-weight:650; fill:var(--fg); }}
-.node .rate {{ font-size:13px; font-weight:600; fill:var(--accent); font-variant-numeric:tabular-nums; }}
-.node .sub {{ font-size:11px; fill:var(--muted); }}
-.node.made .stripe {{ fill:var(--made); }} .node.mined .stripe {{ fill:var(--mined); }}
-.node.raw .stripe {{ fill:var(--raw); }} .node.locked .stripe {{ fill:var(--locked); }}
-.node.locked .card {{ stroke:var(--locked); stroke-dasharray:6 4; }}
-.node.top .card {{ stroke:var(--accent); stroke-width:2; }}
-.node .halo {{ fill:var(--accent); opacity:.28; }}
-.mono rect {{ fill:var(--tile); }} .mono text {{ font-size:12px; font-weight:700; fill:var(--muted); }}
-.wire {{ fill:none; stroke-linecap:round; opacity:.55; }}
-.edge.from-made .wire {{ stroke:var(--made); }} .edge.from-mined .wire {{ stroke:var(--mined); }}
-.edge.from-raw .wire, .edge.from-locked .wire {{ stroke:var(--raw); }}
-.edge.loop .wire {{ stroke:var(--loop); stroke-dasharray:8 6; opacity:.8; }}
-.arrow.made path {{ fill:var(--made); }} .arrow.mined path {{ fill:var(--mined); }}
-.arrow.raw path, .arrow.locked path {{ fill:var(--raw); }} .arrow.loop path {{ fill:var(--loop); }}
-.pulse {{ fill:none; stroke:#fff; stroke-linecap:round; stroke-dasharray:1 16; opacity:0; }}
-.animate .edge:not(.loop) .pulse {{ opacity:.55; animation:flow 1.1s linear infinite; }}
-@keyframes flow {{ to {{ stroke-dashoffset:-17; }} }}
-@media (prefers-reduced-motion: reduce) {{ .animate .edge .pulse {{ animation:none; opacity:0; }} }}
-.pill rect {{ fill:var(--panel); stroke:var(--border); }} .pill text {{ font-size:11px; font-weight:600; fill:var(--muted); font-variant-numeric:tabular-nums; }}
-.node, .edge {{ transition:opacity .15s; }}
-.focus .node, .focus .edge {{ opacity:.18; }}
-.focus .node.on, .focus .edge.on {{ opacity:1; }}
-.focus .edge.on .wire {{ opacity:.9; }}
-#tip {{ position:fixed; pointer-events:none; max-width:300px; background:var(--panel); border:1px solid var(--border); border-radius:12px;
-  padding:10px 12px; box-shadow:var(--shadow); font-size:12.5px; opacity:0; transition:opacity .1s; z-index:9; }}
-#tip.show {{ opacity:1; }} #tip h3 {{ margin:0 0 4px; font-size:14px; }} #tip .k {{ color:var(--muted); }}
-#tip div {{ margin-top:3px; }}
+.ico.mono {{ background:var(--s4); border-radius:.4rem; }}
+.ratio {{ font-size:.93rem; color:var(--ink-subtle); }} .ratio b {{ color:var(--ink); font-weight:600; }}
+/* ── node space ── */
+svg text {{ font-family:var(--font); }}
+.sc-made {{ stop-color:var(--made); }} .sc-mined {{ stop-color:var(--mined); }} .sc-raw {{ stop-color:var(--raw); }}
+.sc-locked {{ stop-color:var(--locked); }} .sc-loop {{ stop-color:var(--loop); }} .sc-top {{ stop-color:var(--top); }}
+circle.sc-made {{ fill:var(--made); }} circle.sc-mined {{ fill:var(--mined); }} circle.sc-raw {{ fill:var(--raw); }}
+circle.sc-locked {{ fill:var(--locked); }} circle.sc-loop {{ fill:var(--loop); }} circle.sc-top {{ fill:var(--top); }}
+.layer-shadows rect {{ fill:#000; opacity:.55; }}
+.card {{ fill:var(--s2); stroke:rgba(255,255,255,.07); stroke-width:1.2; }}
+.tint {{ pointer-events:none; }}
+.tile {{ fill:rgba(255,255,255,.04); stroke:rgba(255,255,255,.08); }}
+.node .eyebrow {{ font-size:12.5px; font-weight:600; letter-spacing:.14em; fill:var(--ink-subtle); }}
+.node .name {{ font-size:22px; font-weight:600; letter-spacing:-.02em; fill:var(--ink); }}
+.node .name.long {{ font-size:18px; }}
+.node .meta {{ font-size:15px; fill:var(--ink-subtle); }}
+.node .rate {{ font-family:var(--mono); font-weight:600; fill:var(--ink-muted); }}
+.node.made .dot {{ fill:var(--made); }} .node.mined .dot {{ fill:var(--mined); }} .node.raw .dot {{ fill:var(--raw); }}
+.node.locked .dot {{ fill:var(--locked); }} .node.top .dot {{ fill:var(--top); }}
+.node.made .tile {{ stroke:color-mix(in srgb, var(--made) 30%, transparent); }}
+.node.mined .tile {{ stroke:color-mix(in srgb, var(--mined) 30%, transparent); }}
+.node.locked .card {{ stroke:color-mix(in srgb, var(--locked) 45%, transparent); stroke-dasharray:6 5; }}
+.node.top .card {{ stroke:color-mix(in srgb, var(--top) 55%, transparent); stroke-width:1.5; }}
+.node.top .rate {{ fill:var(--top); }}
+.node .lift {{ transition:transform .25s cubic-bezier(.2,.8,.2,1); transform-box:fill-box; }}
+.node:hover .lift {{ transform:translateY(-3px); }}
+.node:hover .card, .node.on .card {{ stroke:rgba(255,255,255,.22); }}
+.node.top:hover .card {{ stroke:var(--top); }}
+.mono rect {{ fill:var(--s4); }} .mono text {{ font-size:14px; font-weight:600; fill:var(--ink-subtle); }}
+/* wires: gradient core + blurred glow underneath + light dots travelling along */
+.wire {{ fill:none; stroke-linecap:round; opacity:.9; }}
+.edge.loop .wire {{ stroke-dasharray:10 8; }}
+.glow {{ fill:none; stroke-linecap:round; opacity:.45; transition:opacity .3s; }}
+.layer-glow {{ transition:opacity .3s; }}
+.canvas:hover .glow {{ opacity:.75; }}
+.socket {{ opacity:.95; }}
+.pulse {{ fill:none; stroke:#fff; stroke-linecap:round; opacity:0; }}
+.animate .edge:not(.loop) .pulse {{ opacity:.75; animation:flow 1.4s linear infinite; }}
+.animate .edge.on .pulse {{ animation-duration:.7s; opacity:1; }}
+@keyframes flow {{ from {{ stroke-dashoffset:var(--gap); }} to {{ stroke-dashoffset:0; }} }}
+.animate .glow {{ animation:breathe 3.2s ease-in-out infinite; }}
+@keyframes breathe {{ 50% {{ stroke-opacity:.6; }} }}
+@media (prefers-reduced-motion: reduce) {{ .animate .edge .pulse, .animate .glow {{ animation:none; }} .node .lift {{ transition:none; }} }}
+.pill rect {{ fill:rgba(10,10,14,.88); stroke:rgba(255,255,255,.1); }}
+.pill text {{ font:600 13.5px var(--mono); letter-spacing:.04em; fill:var(--ink-muted); }}
+.node, .edge, .pill, .socket {{ transition:opacity .2s; }}
+.focus .node, .focus .edge, .focus .pill, .focus .socket {{ opacity:.12; }}
+.focus .glow {{ opacity:.04; }}
+.focus .node.on, .focus .edge.on, .focus .pill.on, .focus .socket.on {{ opacity:1; }}
+.focus .glow.on {{ opacity:1; }}
+#tip {{ position:fixed; pointer-events:none; max-width:24rem; background:color-mix(in srgb, var(--s3) 94%, transparent); border:1px solid var(--hairline-strong);
+  border-radius:.9rem; padding:.85rem 1rem; font-size:.9rem; color:var(--ink-muted); opacity:0; transition:opacity .12s; z-index:9;
+  backdrop-filter:blur(10px); box-shadow:0 12px 40px rgba(0,0,0,.5), inset 0 1px 0 rgba(255,255,255,.05); }}
+#tip.show {{ opacity:1; }} #tip h3 {{ margin:0 0 .4rem; font-size:1.05rem; font-weight:600; letter-spacing:-0.01em; color:var(--ink); }}
+#tip .k {{ color:var(--ink-3); display:inline-block; min-width:5.5rem; }}
+#tip div {{ margin-top:.2rem; }}
 </style>{extra_head}</head><body>
 """
 
@@ -377,8 +509,9 @@ INIT_JS = """window.fhudInit = () => {{
   const W = +svg.dataset.w, H = +svg.dataset.h;
   let vb = {{x: 0, y: 0, w: W, h: H}};
   const apply = () => svg.setAttribute('viewBox', `${{vb.x}} ${{vb.y}} ${{vb.w}} ${{vb.h}}`);
-  const fit = () => {{ const pad = 24, r = canvas.clientWidth / canvas.clientHeight;
-    let w = W + pad * 2, h = H + pad * 2; if (w / h < r) w = h * r; else h = w / r;
+  const fit = () => {{ const pad = 56, r = canvas.clientWidth / canvas.clientHeight;
+    let w = Math.max(W + pad * 2, canvas.clientWidth / 1.6), h = Math.max(H + pad * 2, canvas.clientHeight / 1.6);
+    if (w / h < r) w = h * r; else h = w / r;
     vb = {{x: (W - w) / 2, y: (H - h) / 2, w, h}}; apply(); }};
   const zoom = (f, cx, cy) => {{ const r = svg.getBoundingClientRect();
     const px = vb.x + (cx - r.left) / r.width * vb.w, py = vb.y + (cy - r.top) / r.height * vb.h;
@@ -399,7 +532,7 @@ INIT_JS = """window.fhudInit = () => {{
   const setAnim = on => {{ svg.classList.toggle('animate', on); anim.setAttribute('aria-pressed', on); }};
   setAnim(!reduce); anim.onclick = () => setAnim(anim.getAttribute('aria-pressed') !== 'true');
   // hover: highlight a part with everything flowing into and out of it
-  const edges = [...svg.querySelectorAll('.edge')];
+  const edges = [...svg.querySelectorAll('.edge, .glow, .socket, .pill')];
   const esc = s => s.replace(/[&<>]/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;'}})[c]);
   svg.querySelectorAll('.node').forEach(n => {{
     const id = n.dataset.id, info = JSON.parse(n.dataset.info);

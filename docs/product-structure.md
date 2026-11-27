@@ -47,6 +47,7 @@ Factorio-specific extensions:
 | `/fhud-bom <item> [rate]` | Exports it to `script-output/factorio-hud/bom-<item>.json` |
 | `src/factorio_hud/bom.py` | **Reference model** for offline analysis, built on **networkx**. The structure is an `nx.DiGraph`. Processing order, LLCs (topological generations), where-used (predecessors), multi-level implosion and explosion (ancestors and descendants), pegging (all simple paths), loops (simple cycles) and the DAG checks all come from networkx. `flow_graph(rate)` gives the material-flow network (child → parent with rates) for a flow engine |
 | `src/factorio_hud/flowgraph.py` | **Node view.** Draws the flow network as a left-to-right pipeline with **Graphviz `dot`** (layered layout, crossing minimisation, spline edges). It writes a self-contained HTML page: `python -m factorio_hud.flowgraph <item> --open` |
+| `DESIGN.md` | **Web look.** The design system the node view and live page follow: Linear's dark style from [awesome-design-md](https://github.com/VoltAgent/awesome-design-md) (MIT). Change the page by editing to these tokens |
 | `src/factorio_hud/liveview.py` | **Live web view.** A localhost server that watches `live.json` (written by *Send to web* / Ctrl+Shift+W in the HUD) and pushes each new graph to the open page over Server-Sent Events |
 | `scripts/check_bom.py` | Recomputes every exported number in Python and compares |
 | `scripts/smoke_bom.py` | Game-free tests of the model's edge cases |

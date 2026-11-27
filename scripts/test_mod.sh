@@ -66,15 +66,21 @@ PY="${PYTHON:-$DEFAULT_PY}"
 echo "--- Python BOM model (game-free) ---"
 "$PY" "$ROOT/scripts/smoke_bom.py" > "$WORK/bom-smoke.txt" 2>&1 || true
 grep -E '^(FAIL|ALL|[0-9]+ FAILURES)' "$WORK/bom-smoke.txt" || tail -5 "$WORK/bom-smoke.txt"
+echo "--- Live web view (game-free) ---"
+"$PY" "$ROOT/scripts/smoke_live.py" > "$WORK/live-smoke.txt" 2>&1 || true
+grep -E '^(FAIL|ALL|[0-9]+ FAILURES)' "$WORK/live-smoke.txt" || tail -5 "$WORK/live-smoke.txt"
 echo "--- BOM cross-check: Lua exports vs Python model ---"
 # fhud-test-bom/: the test mod's exports; factorio-hud/: written by the real /fhud-bom code path.
 "$PY" "$ROOT/scripts/check_bom.py" "$BOM_DIR" "$WORK/user/script-output/factorio-hud/bom-electronic-circuit.json" \
+    "$WORK/user/script-output/factorio-hud/live.json" \
     > "$WORK/bom-check.txt" 2>&1 || true
 grep -vE '^PASS' "$WORK/bom-check.txt"
 
-passes=$(( $(grep -c '^PASS' "$RESULT" || true) + $(grep -c '^PASS' "$WORK/bom-smoke.txt" || true) + $(grep -c '^PASS' "$WORK/bom-check.txt" || true) ))
+passes=$(( $(grep -c '^PASS' "$RESULT" || true) + $(grep -c '^PASS' "$WORK/bom-smoke.txt" || true) + $(grep -c '^PASS' "$WORK/bom-check.txt" || true) + $(grep -c '^PASS' "$WORK/live-smoke.txt" || true) ))
 fails=$(( $(grep -c -E '^(FAIL|ERROR)' "$RESULT" || true) + $(grep -c -E '^(FAIL|ERROR|Traceback)' "$WORK/bom-smoke.txt" || true) + $(grep -c -E '^(FAIL|Traceback)' "$WORK/bom-check.txt" || true) ))
 grep -q '^ALL BOM SMOKE CHECKS PASSED' "$WORK/bom-smoke.txt" || fails=$((fails + 1))
+grep -q '^ALL LIVE VIEW CHECKS PASSED' "$WORK/live-smoke.txt" || fails=$((fails + 1))
+fails=$(( fails + $(grep -c -E '^(FAIL|Traceback)' "$WORK/live-smoke.txt" || true) ))
 grep -q 'exports match the Python model' "$WORK/bom-check.txt" || fails=$((fails + 1))
 echo "--------------------------------"
 echo "passed: $passes   failed/errored: $fails"

@@ -53,6 +53,21 @@ The hovered machine itself always uses its real numbers: its actual recipe, spee
 research productivity, capped at the recipe's maximum. For drills it also uses
 mining productivity and, for pumpjacks, the well's yield.
 
+## Live web view
+
+Run this once, from the repo:
+
+```
+.venv/bin/python -m factorio_hud.liveview
+```
+
+It opens `http://127.0.0.1:8765` and waits. In game, press **Send to web** (the
+export icon in the panel's title bar) to send what the panel shows, or hover a
+machine and press **Ctrl+Shift+W** (rebindable under Controls) to send that machine
+with its real recipe, speed and productivity. The page swaps in the new flow graph
+straight away, with no reload. The mod writes `script-output/factorio-hud/live.json`
+and the server watches it, because a mod can only write files.
+
 ## Bill of materials export
 
 ```

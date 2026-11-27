@@ -261,7 +261,7 @@ def render_svg(ps: ProductStructure, rate: float, extra_icons: Iterable[str] = (
 
 # ───── page ─────
 
-PAGE = """<!doctype html>
+PAGE_HEAD = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{title}</title>
@@ -343,8 +343,11 @@ svg text {{ font-family:ui-sans-serif, -apple-system, system-ui, "Segoe UI", san
   padding:10px 12px; box-shadow:var(--shadow); font-size:12.5px; opacity:0; transition:opacity .1s; z-index:9; }}
 #tip.show {{ opacity:1; }} #tip h3 {{ margin:0 0 4px; font-size:14px; }} #tip .k {{ color:var(--muted); }}
 #tip div {{ margin-top:3px; }}
-</style></head><body>
-<header>
+</style>{extra_head}</head><body>
+"""
+
+# The app fragment: everything that changes when a new structure arrives (see liveview.py).
+APP = """<header>
   <div class="title">{top_icon}<div><h1>{heading}</h1><div class="subtitle">{subtitle}</div></div></div>
   <div class="stats">{stats}</div>
 </header>
@@ -364,9 +367,10 @@ svg text {{ font-family:ui-sans-serif, -apple-system, system-ui, "Segoe UI", san
   </section>
   <aside>{side}</aside>
 </main>
-<div id="tip"></div>
-<script>
-(() => {{
+"""
+
+# Re-runnable: liveview swaps #app and calls fhudInit() again.
+INIT_JS = """window.fhudInit = () => {{
   const svg = document.getElementById('graph'), canvas = document.getElementById('canvas'), tip = document.getElementById('tip');
   const W = +svg.dataset.w, H = +svg.dataset.h;
   let vb = {{x: 0, y: 0, w: W, h: H}};
@@ -410,11 +414,20 @@ svg text {{ font-family:ui-sans-serif, -apple-system, system-ui, "Segoe UI", san
     n.addEventListener('pointermove', e => {{ tip.style.left = Math.min(e.clientX + 16, innerWidth - 320) + 'px'; tip.style.top = (e.clientY + 16) + 'px'; }});
     n.addEventListener('pointerleave', () => {{ svg.classList.remove('focus'); svg.querySelectorAll('.on').forEach(x => x.classList.remove('on')); tip.classList.remove('show'); }});
   }});
-  addEventListener('resize', fit); fit();
-}})();
-</script>
-</body></html>
+  window.__fhudFit = fit; fit();
+}};
+if (!window.__fhudResize) {{ window.__fhudResize = true; addEventListener('resize', () => window.__fhudFit && window.__fhudFit()); }}
+window.fhudInit();
+
 """
+
+PAGE = PAGE_HEAD + """<div id="app">{app}</div>
+<div id="tip"></div>
+{extra_body}<script>
+""" + INIT_JS + """</script>
+{extra_script}</body></html>
+"""
+
 
 
 def _side_panel(ps: ProductStructure, rate: float, used: set[str]) -> str:
@@ -456,20 +469,30 @@ def _side_panel(ps: ProductStructure, rate: float, used: set[str]) -> str:
     return "\n".join(parts)
 
 
-def render_html(ps: ProductStructure, rate: float) -> str:
+def render_app(ps: ProductStructure, rate: float) -> tuple[str, str]:
+    """(title, app fragment) for the structure at `rate`."""
     x = ps.explode(rate)
     stats = [(fmt_rate(rate), "output"), (str(len(ps.parts)), "parts"), (str(ps.depth + 1), "levels"),
              (fmt_count(sum(c for m, c in x.machines.items() if m != "character")), "machines"),
              (str(len(x.inputs)), "inputs")]
     stats_html = "".join(f'<div class="stat"><b>{v}</b><span>{k}</span></div>' for v, k in stats)
+    sent = _as_dict(ps.meta.get("sent"))
+    via = f" · sent from {html.escape(str(sent['machine']).replace('-', ' '))}" if sent.get("machine") else ""
     subtitle = (f"{'Using your research' if ps.use_research else 'Ignoring research'} · "
-                f"{len(ps.loops())} loop(s) · layout by Graphviz, structure by networkx")
+                f"{len(ps.loops())} loop(s){via} · layout by Graphviz, structure by networkx")
     used: set[str] = set()
     side = _side_panel(ps, rate, used)
     top_icon = icon_img(ps.top, 44, used)
-    return PAGE.format(title=html.escape(f"Flow: {pretty(ps.top)}"), top_icon=top_icon,
-                       heading=html.escape(pretty(ps.top)), subtitle=html.escape(subtitle),
-                       stats=stats_html, svg=render_svg(ps, rate, used), side=side)
+    app = APP.format(top_icon=top_icon, heading=html.escape(pretty(ps.top)), subtitle=subtitle,
+                     stats=stats_html, svg=render_svg(ps, rate, used), side=side)
+    return f"Flow: {pretty(ps.top)}", app
+
+
+def render_html(ps: ProductStructure, rate: float, *, extra_head: str = "", extra_body: str = "",
+                extra_script: str = "") -> str:
+    title, app = render_app(ps, rate)
+    return PAGE.format(title=html.escape(title), app=app, extra_head=extra_head,
+                       extra_body=extra_body, extra_script=extra_script)
 
 
 def main(argv: Iterable[str] | None = None) -> int:

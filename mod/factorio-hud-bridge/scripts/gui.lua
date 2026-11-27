@@ -15,12 +15,13 @@ local calculator = require("scripts.calculator")
 local context = require("scripts.context")
 local tech = require("scripts.tech")
 local bom = require("scripts.bom")
+local export = require("scripts.export")
 
 local M = {}
 
 -- Bump whenever the panel's element tree changes: panels built by an older
 -- version are destroyed and rebuilt on the next refresh.
-local LAYOUT = 7
+local LAYOUT = 9
 
 local DEFAULT_PRODUCT = "automation-science-pack"   -- red science
 
@@ -249,6 +250,18 @@ local function build_panel(player)
     spacer.style.right_margin = 4
     spacer.drag_target = panel
     local next_sz = SIZES[size_index(st.size) % #SIZES + 1]
+    -- A light tool button: the export icon is dark and vanishes on a frame_action_button.
+    local send = tb.add{
+        type = "sprite-button",
+        name = "fhud_send",
+        sprite = "utility/export",
+        tooltip = "Send to web view: what this panel shows\n(Ctrl+Shift+W sends the machine under your cursor)\n"
+            .. "Run  python -m factorio_hud.liveview  to watch it update.",
+        style = "tool_button",
+    }
+    send.style.width = 24
+    send.style.height = 24
+    send.style.padding = 0
     tb.add{
         type = "sprite-button",
         name = "fhud_size",
@@ -266,8 +279,9 @@ local function build_panel(player)
     tb.add{
         type = "sprite-button",
         name = "fhud_follow",
-        sprite = st.follow and "utility/play" or "utility/stop",
-        tooltip = "Follow in-game (auto-switch to the crafter you're hovering)\nClick to toggle",
+        sprite = "utility/track_button_white",
+        toggled = st.follow,
+        tooltip = "Follow: switch to the machine you hover (highlighted = on)\nClick to toggle",
         style = "frame_action_button",
     }
     tb.add{
@@ -709,6 +723,17 @@ local function refresh(player, force_redraw)
                            "  @  " .. fmt_rate(rate, "sec") .. " (" .. fmt_rate(rate, "min") .. ")" }
     end
 
+    st.last_target = nil
+    if product and rate > 0 then
+        st.last_target = { product = product, rate = rate }
+        if info then
+            st.last_target.root = {
+                recipe = info.recipe and info.recipe.name or nil, machine = info.machine_name,
+                speed = info.speed, productivity = info.prod, yield = info.yield,
+            }
+        end
+    end
+
     if not product or rate <= 0 or not calculator.has_recipe_or_resource(product) then
         clear_results(scroll)
         return
@@ -734,6 +759,36 @@ local function refresh(player, force_redraw)
     set_section_visible(scroll, "fhud_byproducts", n_bp > 0)
     local n_locked = render_locked(scroll.fhud_locked, sol, force)
     set_section_visible(scroll, "fhud_locked", n_locked > 0)
+end
+
+-- ───── send to the live web view ─────
+
+local function target_from_info(info)
+    return {
+        product = info.product, rate = info.rate,
+        root = { recipe = info.recipe and info.recipe.name or nil, machine = info.machine_name,
+                 speed = info.speed, productivity = info.prod, yield = info.yield },
+    }
+end
+
+-- prefer_hovered (hotkey): the machine under the cursor / opened, else the panel's target.
+function M.send_to_web(player, prefer_hovered)
+    local st = pstate(player)
+    local target = nil
+    if prefer_hovered then
+        local e = current_entity(player)
+        local info = e and context.describe(e)
+        if info and not info.error then target = target_from_info(info) end
+    end
+    target = target or st.last_target
+    if not target then
+        player.print("[Factorio HUD] Nothing to send: hover a machine or pick an item in the panel.")
+        return nil
+    end
+    local path, msg = export.write(target.product, target.rate, player,
+        { live = true, root = target.root, source = prefer_hovered and "hotkey" or "HUD button" })
+    player.print(msg)
+    return path
 end
 
 -- ───── public API ─────
@@ -775,6 +830,8 @@ function M.on_click(event)
     elseif n == "fhud_close" then
         pstate(player).shown = false
         destroy_panel(player)
+    elseif n == "fhud_send" then
+        M.send_to_web(player, false)
     elseif n == "fhud_size" then
         local st = pstate(player)
         st.size = SIZES[size_index(st.size) % #SIZES + 1].name
@@ -783,7 +840,7 @@ function M.on_click(event)
     elseif n == "fhud_follow" then
         local st = pstate(player)
         st.follow = not st.follow
-        elt.sprite = st.follow and "utility/play" or "utility/stop"
+        elt.toggled = st.follow
         refresh(player, true)
     elseif n:sub(1, 10) == "fhud_node_" then
         local part = elt.tags.fhud_part

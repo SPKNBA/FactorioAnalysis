@@ -242,6 +242,9 @@ local function phase_bom_mid()
         "export_bom rejects unknown items with the usage text", bad_msg)
     local neg_path = remote.call("factorio_hud", "export_bom", "iron-plate", -5)
     check(neg_path == nil, "export_bom rejects a non-positive rate")
+    local live_path, live_msg = remote.call("factorio_hud", "send_live", "automation-science-pack", 2)
+    check(live_path ~= nil and live_msg:find("live web view", 1, true) ~= nil,
+        "send_live writes the export and factorio-hud/live.json", live_msg)
 
     bom_sweep("mid", snap)
 end
